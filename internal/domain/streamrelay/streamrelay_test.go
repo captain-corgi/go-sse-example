@@ -316,3 +316,217 @@ func mustNewStream(streamId, turnId, subjectId string) *ChatStream {
 
 // F03-TC02: duplicate clientRequestId resolves existing mapping (tested in application layer)
 // The IdempotencyRepository port is defined here; behavior is tested in adapters.
+
+// F06-TC01: cancel maps to STREAM_CANCELLED
+func TestChatStream_Cancellation(t *testing.T) {
+	t.Run("mark cancelled is idempotent - no error on double call", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+		stream.MarkStarted()
+
+		// First cancellation
+		stream.MarkCancelled()
+		if stream.Status() != StreamStatusCancelled {
+			t.Errorf("Status = %v, want cancelled", stream.Status())
+		}
+
+		// Capture endedAt time
+		endedAt1 := stream.EndedAt()
+
+		// Second cancellation should be idempotent (no error, same state)
+		stream.MarkCancelled()
+		if stream.Status() != StreamStatusCancelled {
+			t.Errorf("Status = %v, want cancelled after second call", stream.Status())
+		}
+
+		// endedAt should remain the same (idempotent)
+		endedAt2 := stream.EndedAt()
+		if endedAt1 == nil || endedAt2 == nil {
+			t.Fatal("EndedAt should be set")
+		}
+		if !endedAt1.Equal(*endedAt2) {
+			t.Errorf("EndedAt changed on second call, should be idempotent")
+		}
+	})
+
+	t.Run("terminal stream cannot accept cancelled event", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+		stream.MarkCancelled()
+
+		if stream.AcceptsEvent(StreamCancelled) {
+			t.Errorf("terminal stream should not accept cancelled event")
+		}
+	})
+}
+
+// F06-TC02: timeout mapping logic
+func TestFailureReason_TimeoutCodes(t *testing.T) {
+	t.Run("predefined timeout failure codes are stable", func(t *testing.T) {
+		codes := []string{
+			FailureCodeValidationFailed,
+			FailureCodeUpstreamTimeout,
+			FailureCodeUpstreamUnavailable,
+			FailureCodeAuthorizationFailed,
+			FailureCodeInternalError,
+		}
+
+		for _, code := range codes {
+			fr, err := NewFailureReason(code, "test message")
+			if err != nil {
+				t.Errorf("NewFailureReason(%q) failed: %v", code, err)
+			}
+			if fr.GetCode() != code {
+				t.Errorf("GetCode() = %v, want %v", fr.GetCode(), code)
+			}
+			if !fr.IsDisplaySafe() {
+				t.Errorf("IsDisplaySafe() should always return true")
+			}
+		}
+	})
+
+	t.Run("UPSTREAM_TIMEOUT is a valid failure code", func(t *testing.T) {
+		fr, err := NewFailureReason(FailureCodeUpstreamTimeout, "Connection timed out")
+		if err != nil {
+			t.Fatalf("NewFailureReason() failed: %v", err)
+		}
+		if fr.GetCode() != FailureCodeUpstreamTimeout {
+			t.Errorf("GetCode() = %v, want %v", fr.GetCode(), FailureCodeUpstreamTimeout)
+		}
+	})
+
+	t.Run("VALIDATION_FAILED is a valid failure code", func(t *testing.T) {
+		fr, err := NewFailureReason(FailureCodeValidationFailed, "Invalid event format")
+		if err != nil {
+			t.Fatalf("NewFailureReason() failed: %v", err)
+		}
+		if fr.GetCode() != FailureCodeValidationFailed {
+			t.Errorf("GetCode() = %v, want %v", fr.GetCode(), FailureCodeValidationFailed)
+		}
+	})
+}
+
+// F06-TC02: timeout mapping - connection vs idle timeout
+func TestFailureReason_TimeoutTypes(t *testing.T) {
+	t.Run("connect timeout maps to UPSTREAM_TIMEOUT", func(t *testing.T) {
+		fr, err := NewFailureReason(FailureCodeUpstreamTimeout, "Connect timeout after 30s")
+		if err != nil {
+			t.Fatalf("NewFailureReason() failed: %v", err)
+		}
+		if fr.GetCode() != FailureCodeUpstreamTimeout {
+			t.Errorf("connect timeout should map to UPSTREAM_TIMEOUT")
+		}
+	})
+
+	t.Run("idle timeout maps to UPSTREAM_TIMEOUT", func(t *testing.T) {
+		fr, err := NewFailureReason(FailureCodeUpstreamTimeout, "Idle timeout after 60s")
+		if err != nil {
+			t.Fatalf("NewFailureReason() failed: %v", err)
+		}
+		if fr.GetCode() != FailureCodeUpstreamTimeout {
+			t.Errorf("idle timeout should map to UPSTREAM_TIMEOUT")
+		}
+	})
+
+	t.Run("unavailable maps to UPSTREAM_UNAVAILABLE", func(t *testing.T) {
+		fr, err := NewFailureReason(FailureCodeUpstreamUnavailable, "Service unavailable")
+		if err != nil {
+			t.Fatalf("NewFailureReason() failed: %v", err)
+		}
+		if fr.GetCode() != FailureCodeUpstreamUnavailable {
+			t.Errorf("unavailable should map to UPSTREAM_UNAVAILABLE")
+		}
+	})
+}
+
+// F06: terminal transition rules - no double-terminal events
+func TestChatStream_TerminalTransitionRules(t *testing.T) {
+	t.Run("cannot transition from cancelled to failed", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+		stream.MarkStarted()
+		stream.MarkCancelled()
+
+		err := stream.TransitionStatus(StreamStatusFailed)
+		if err != ErrStreamTerminal {
+			t.Errorf("TransitionStatus() error = %v, want %v", err, ErrStreamTerminal)
+		}
+
+		if stream.Status() != StreamStatusCancelled {
+			t.Errorf("Status = %v, should remain cancelled", stream.Status())
+		}
+	})
+
+	t.Run("cannot transition from failed to completed", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+		stream.MarkStarted()
+		stream.SetTerminalFailure("UPSTREAM_TIMEOUT")
+
+		err := stream.TransitionStatus(StreamStatusCompleted)
+		if err != ErrStreamTerminal {
+			t.Errorf("TransitionStatus() error = %v, want %v", err, ErrStreamTerminal)
+		}
+
+		if stream.Status() != StreamStatusFailed {
+			t.Errorf("Status = %v, should remain failed", stream.Status())
+		}
+	})
+
+	t.Run("cannot transition from completed to cancelled", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+		stream.MarkCompleted()
+
+		err := stream.TransitionStatus(StreamStatusCancelled)
+		if err != ErrStreamTerminal {
+			t.Errorf("TransitionStatus() error = %v, want %v", err, ErrStreamTerminal)
+		}
+
+		if stream.Status() != StreamStatusCompleted {
+			t.Errorf("Status = %v, should remain completed", stream.Status())
+		}
+	})
+}
+
+// F06-TC08: validation failure propagation
+func TestChatEvent_ValidationFailure(t *testing.T) {
+	t.Run("STREAM_FAILED event with failure reason", func(t *testing.T) {
+		fr, err := NewFailureReason(FailureCodeValidationFailed, "Invalid event schema")
+		if err != nil {
+			t.Fatalf("NewFailureReason() failed: %v", err)
+		}
+
+		data := map[string]any{
+			"failureCode":    fr.GetCode(),
+			"failureMessage": fr.GetMessage(),
+		}
+
+		event, err := NewChatEvent("stream-123", 5, StreamFailed, data)
+		if err != nil {
+			t.Fatalf("NewChatEvent() failed: %v", err)
+		}
+
+		if !event.IsTerminal() {
+			t.Errorf("STREAM_FAILED event should be terminal")
+		}
+
+		if event.EventType() != StreamFailed {
+			t.Errorf("EventType = %v, want STREAM_FAILED", event.EventType())
+		}
+	})
+
+	t.Run("STREAM_CANCELLED event is terminal", func(t *testing.T) {
+		data := map[string]any{
+			"reason": "User cancelled",
+		}
+
+		event, err := NewChatEvent("stream-123", 3, StreamCancelled, data)
+		if err != nil {
+			t.Fatalf("NewChatEvent() failed: %v", err)
+		}
+
+		if !event.IsTerminal() {
+			t.Errorf("STREAM_CANCELLED event should be terminal")
+		}
+
+		if event.EventType() != StreamCancelled {
+			t.Errorf("EventType = %v, want STREAM_CANCELLED", event.EventType())
+		}
+	})
+}

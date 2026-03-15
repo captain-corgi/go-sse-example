@@ -87,10 +87,12 @@ func (s *ChatStream) TerminalFailureReason() string {
 }
 
 // SetStatus updates the stream status.
-// If the status is terminal, sets endedAt.
+// If the status is terminal, sets endedAt (only once, on first terminal transition).
 func (s *ChatStream) SetStatus(status StreamStatus) {
 	s.status = status
-	if status.IsTerminal() {
+	// Only set endedAt if this is a transition to terminal state
+	// and endedAt hasn't been set yet (idempotent terminal handling)
+	if status.IsTerminal() && s.endedAt == nil {
 		now := time.Now()
 		s.endedAt = &now
 	}

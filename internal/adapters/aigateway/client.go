@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/anthropics/go-sse-example/internal/domain/aigateway"
 )
@@ -23,19 +24,27 @@ type HTTPStreamClient struct {
 	// HTTPClient is the HTTP client to use (allows testing with custom transport)
 	HTTPClient *http.Client
 
-	// RequestTimeout is the timeout for establishing the stream
-	RequestTimeout int // seconds
+	// RequestTimeout is the timeout for establishing the stream connection
+	RequestTimeout time.Duration
 
 	mu sync.Mutex
 }
 
-// NewHTTPStreamClient creates a new HTTPStreamClient.
+// NewHTTPStreamClient creates a new HTTPStreamClient with default timeouts.
 func NewHTTPStreamClient(baseURL, apiToken string) *HTTPStreamClient {
+	return NewHTTPStreamClientWithTimeouts(baseURL, apiToken, 30*time.Second)
+}
+
+// NewHTTPStreamClientWithTimeouts creates a new HTTPStreamClient with custom timeouts.
+// connectTimeout is the timeout for establishing the stream connection.
+func NewHTTPStreamClientWithTimeouts(baseURL, apiToken string, connectTimeout time.Duration) *HTTPStreamClient {
 	return &HTTPStreamClient{
-		BaseURL:     baseURL,
-		APIToken:    apiToken,
-		HTTPClient:  &http.Client{},
-		RequestTimeout: 30,
+		BaseURL:        baseURL,
+		APIToken:       apiToken,
+		HTTPClient: &http.Client{
+			Timeout: connectTimeout,
+		},
+		RequestTimeout: connectTimeout,
 	}
 }
 

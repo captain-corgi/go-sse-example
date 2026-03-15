@@ -48,6 +48,7 @@ func (m *MockAIStreamClient) SubmitRequest(ctx context.Context, req *aigateway.A
 }
 
 // CancelStream cancels an active stream.
+// If the stream doesn't exist, returns nil (idempotent cancellation).
 func (m *MockAIStreamClient) CancelStream(ctx context.Context, streamId string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -55,10 +56,9 @@ func (m *MockAIStreamClient) CancelStream(ctx context.Context, streamId string) 
 	if handle, ok := m.streams[streamId]; ok {
 		handle.Close()
 		delete(m.streams, streamId)
-		return nil
 	}
-
-	return fmt.Errorf("stream not found: %s", streamId)
+	// Return nil even if stream doesn't exist - cancellation is idempotent
+	return nil
 }
 
 // QueueEvent queues an event to be delivered to the stream.

@@ -6,6 +6,7 @@ import (
 
 	appstreamrelay "github.com/anthropics/go-sse-example/internal/application/streamrelay"
 	"github.com/anthropics/go-sse-example/internal/domain/conversation"
+	"github.com/anthropics/go-sse-example/internal/domain/identityaccess"
 	domainstreamrelay "github.com/anthropics/go-sse-example/internal/domain/streamrelay"
 )
 
@@ -19,16 +20,23 @@ const (
 type StreamResolver struct {
 	replayService *appstreamrelay.ReplayService
 	chatRepo      conversation.ChatRepository
+	coordinator   *appstreamrelay.StreamCoordinator
+	streamRepo    domainstreamrelay.StreamRepository
 }
 
 // NewStreamResolver creates a new StreamResolver.
+// The coordinator and streamRepo are optional for subscription-only use cases.
 func NewStreamResolver(
 	replayService *appstreamrelay.ReplayService,
 	chatRepo conversation.ChatRepository,
+	coordinator *appstreamrelay.StreamCoordinator,
+	streamRepo domainstreamrelay.StreamRepository,
 ) *StreamResolver {
 	return &StreamResolver{
 		replayService: replayService,
 		chatRepo:      chatRepo,
+		coordinator:   coordinator,
+		streamRepo:    streamRepo,
 	}
 }
 
@@ -154,14 +162,39 @@ func (r *StreamResolver) subscriptionLoop(
 }
 
 // CancelStream cancels an active chat stream.
+// The caller must be the owner of the stream.
 func (r *StreamResolver) CancelStream(ctx context.Context, streamID string) (bool, error) {
-	_, err := RequireSubject(ctx)
+	subject, err := RequireSubject(ctx)
 	if err != nil {
 		return false, err
 	}
 
-	// TODO: Implement actual cancellation via StreamCoordinator
-	// For now, this is a placeholder
+	// Check if streamRepo is available for ownership check
+	if r.streamRepo == nil {
+		return false, domainstreamrelay.ErrStreamNotFound
+	}
+
+	// Load the stream to verify ownership
+	stream, err := r.streamRepo.GetStream(ctx, streamID)
+	if err != nil {
+		return false, err
+	}
+
+	// Authorization check: stream must be owned by subject
+	if !stream.IsOwnedBy(subject.SubjectID()) {
+		return false, identityaccess.ErrUnauthorized
+	}
+
+	// Check if coordinator is available
+	if r.coordinator == nil {
+		return false, domainstreamrelay.ErrStreamNotFound
+	}
+
+	// Cancel the stream via coordinator
+	if err := r.coordinator.CancelStream(ctx, streamID); err != nil {
+		return false, err
+	}
+
 	return true, nil
 }
 

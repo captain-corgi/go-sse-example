@@ -13,6 +13,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/anthropics/go-sse-example/internal/domain/aigateway"
 	"github.com/anthropics/go-sse-example/internal/domain/conversation"
@@ -467,7 +469,12 @@ func (c *StreamCoordinator) OnEvent(ctx context.Context, streamID string, event 
 		case streamrelay.StreamCompleted:
 			stream.MarkCompleted()
 		case streamrelay.StreamFailed:
-			stream.MarkCompleted() // Failed is terminal
+			// Extract failure reason from event data
+			reason := "UNKNOWN_ERROR"
+			if code, ok := event.Data()["failureCode"].(string); ok && code != "" {
+				reason = code
+			}
+			stream.SetTerminalFailure(reason)
 		case streamrelay.StreamCancelled:
 			stream.MarkCancelled()
 		}
@@ -648,4 +655,202 @@ func (s *ReplayService) subscriptionLoop(ctx context.Context, streamID string, e
 			}
 		}
 	}
+}
+
+// F07: Graceful shutdown coordination
+
+// ShutdownCoordinator manages graceful shutdown for stream relay operations.
+//
+// Responsibilities:
+// - signal when shutdown has started
+// - coordinate draining of active streams
+// - enforce shutdown timeout
+type ShutdownCoordinator struct {
+	mu            sync.RWMutex
+	shuttingDown  bool
+	shutdownTimeout time.Duration
+	shutdownDone  chan struct{}
+}
+
+// NewShutdownCoordinator creates a new ShutdownCoordinator.
+func NewShutdownCoordinator(shutdownTimeout time.Duration) *ShutdownCoordinator {
+	return &ShutdownCoordinator{
+		shutdownTimeout: shutdownTimeout,
+		shutdownDone:    make(chan struct{}),
+	}
+}
+
+// InitiateShutdown signals that shutdown has begun.
+// After calling this, CanAcceptNewWork will return false.
+func (c *ShutdownCoordinator) InitiateShutdown() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.shuttingDown {
+		return
+	}
+
+	c.shuttingDown = true
+	close(c.shutdownDone)
+}
+
+// IsShuttingDown returns true if shutdown has been initiated.
+func (c *ShutdownCoordinator) IsShuttingDown() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.shuttingDown
+}
+
+// CanAcceptNewWork returns true if the system can accept new work.
+// Returns false after shutdown has been initiated.
+func (c *ShutdownCoordinator) CanAcceptNewWork() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.shuttingDown
+}
+
+// Wait blocks until shutdown is complete or the context is cancelled.
+// Shutdown is considered complete after the shutdown timeout has elapsed.
+func (c *ShutdownCoordinator) Wait(ctx context.Context) {
+	select {
+	case <-c.shutdownDone:
+		// Shutdown initiated, wait for timeout
+		timeout := time.After(c.shutdownTimeout)
+		select {
+		case <-timeout:
+			return
+		case <-ctx.Done():
+			return
+		}
+	case <-ctx.Done():
+		return
+	}
+}
+
+// F07: Correlation ID propagation
+
+// CorrelationIDs holds all correlation identifiers for a request.
+type CorrelationIDs struct {
+	RequestID string
+	SubjectID string
+	SessionID string
+	TurnID    string
+	StreamID  string
+}
+
+// ToLogFields converts correlation IDs to logging fields.
+// Returns only non-empty IDs.
+func (c CorrelationIDs) ToLogFields() []struct {
+	Key   string
+	Value interface{}
+} {
+	var fields []struct {
+		Key   string
+		Value interface{}
+	}
+
+	if c.RequestID != "" {
+		fields = append(fields, struct {
+			Key   string
+			Value interface{}
+		}{"request_id", c.RequestID})
+	}
+	if c.SubjectID != "" {
+		fields = append(fields, struct {
+			Key   string
+			Value interface{}
+		}{"subject_id", c.SubjectID})
+	}
+	if c.SessionID != "" {
+		fields = append(fields, struct {
+			Key   string
+			Value interface{}
+		}{"session_id", c.SessionID})
+	}
+	if c.TurnID != "" {
+		fields = append(fields, struct {
+			Key   string
+			Value interface{}
+		}{"turn_id", c.TurnID})
+	}
+	if c.StreamID != "" {
+		fields = append(fields, struct {
+			Key   string
+			Value interface{}
+		}{"stream_id", c.StreamID})
+	}
+
+	return fields
+}
+
+// contextKey is the type for context keys to avoid collisions.
+type contextKey string
+
+const (
+	correlationIDsKey contextKey = "correlation_ids"
+)
+
+// ExtractCorrelationIDs extracts all correlation IDs from the context.
+// Returns empty CorrelationIDs if none are set.
+func ExtractCorrelationIDs(ctx context.Context) CorrelationIDs {
+	if ctx == nil {
+		return CorrelationIDs{}
+	}
+
+	ids, ok := ctx.Value(correlationIDsKey).(*CorrelationIDs)
+	if !ok || ids == nil {
+		return CorrelationIDs{}
+	}
+
+	return *ids
+}
+
+// withCorrelationIDs sets all correlation IDs in the context.
+func withCorrelationIDs(ctx context.Context, ids *CorrelationIDs) context.Context {
+	return context.WithValue(ctx, correlationIDsKey, ids)
+}
+
+// getOrCreateCorrelationIDs gets or creates the CorrelationIDs in the context.
+func getOrCreateCorrelationIDs(ctx context.Context) (*CorrelationIDs, context.Context) {
+	ids, ok := ctx.Value(correlationIDsKey).(*CorrelationIDs)
+	if !ok || ids == nil {
+		ids = &CorrelationIDs{}
+		ctx = context.WithValue(ctx, correlationIDsKey, ids)
+	}
+	return ids, ctx
+}
+
+// WithCorrelationRequestID adds a request ID to the correlation context.
+func WithCorrelationRequestID(ctx context.Context, requestID string) context.Context {
+	ids, newCtx := getOrCreateCorrelationIDs(ctx)
+	ids.RequestID = requestID
+	return newCtx
+}
+
+// WithCorrelationSubjectID adds a subject ID to the correlation context.
+func WithCorrelationSubjectID(ctx context.Context, subjectID string) context.Context {
+	ids, newCtx := getOrCreateCorrelationIDs(ctx)
+	ids.SubjectID = subjectID
+	return newCtx
+}
+
+// WithCorrelationSessionID adds a session ID to the correlation context.
+func WithCorrelationSessionID(ctx context.Context, sessionID string) context.Context {
+	ids, newCtx := getOrCreateCorrelationIDs(ctx)
+	ids.SessionID = sessionID
+	return newCtx
+}
+
+// WithCorrelationTurnID adds a turn ID to the correlation context.
+func WithCorrelationTurnID(ctx context.Context, turnID string) context.Context {
+	ids, newCtx := getOrCreateCorrelationIDs(ctx)
+	ids.TurnID = turnID
+	return newCtx
+}
+
+// WithCorrelationStreamID adds a stream ID to the correlation context.
+func WithCorrelationStreamID(ctx context.Context, streamID string) context.Context {
+	ids, newCtx := getOrCreateCorrelationIDs(ctx)
+	ids.StreamID = streamID
+	return newCtx
 }

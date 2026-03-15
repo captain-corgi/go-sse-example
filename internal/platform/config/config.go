@@ -26,6 +26,16 @@ type Config struct {
 
 	// AuthTokenPrefix is the expected token prefix (default: "Bearer ")
 	AuthTokenPrefix string
+
+	// StreamConnectTimeout is the timeout for establishing AI stream connection in seconds (default: 30)
+	StreamConnectTimeout int
+
+	// StreamIdleTimeout is the timeout for receiving events from AI stream in seconds (default: 120)
+	// If no events are received within this duration, the stream is terminated.
+	StreamIdleTimeout int
+
+	// StreamShutdownTimeout is the timeout for graceful shutdown of active streams in seconds (default: 10)
+	StreamShutdownTimeout int
 }
 
 // Load loads configuration from environment variables with defaults.
@@ -37,14 +47,20 @@ func Load() (Config, error) {
 	writeTimeout := getEnvInt("WRITE_TIMEOUT", 30)
 	authHeader := getEnv("AUTH_HEADER", "Authorization")
 	authTokenPrefix := getEnv("AUTH_TOKEN_PREFIX", "Bearer ")
+	streamConnectTimeout := getEnvInt("STREAM_CONNECT_TIMEOUT", 30)
+	streamIdleTimeout := getEnvInt("STREAM_IDLE_TIMEOUT", 120)
+	streamShutdownTimeout := getEnvInt("STREAM_SHUTDOWN_TIMEOUT", 10)
 
 	return Config{
-		Port:            port,
-		Environment:     env,
-		ReadTimeout:     readTimeout,
-		WriteTimeout:    writeTimeout,
-		AuthHeader:      authHeader,
-		AuthTokenPrefix: authTokenPrefix,
+		Port:                  port,
+		Environment:           env,
+		ReadTimeout:           readTimeout,
+		WriteTimeout:          writeTimeout,
+		AuthHeader:            authHeader,
+		AuthTokenPrefix:       authTokenPrefix,
+		StreamConnectTimeout:  streamConnectTimeout,
+		StreamIdleTimeout:     streamIdleTimeout,
+		StreamShutdownTimeout: streamShutdownTimeout,
 	}, nil
 }
 
