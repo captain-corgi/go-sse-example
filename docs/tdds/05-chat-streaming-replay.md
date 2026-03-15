@@ -66,13 +66,13 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
     [*] --> Pending
-    Pending --> Streaming: first non-terminal event
+    Pending --> Active: first non-terminal event
     Pending --> Completed: terminal completion
     Pending --> Failed: terminal failure
     Pending --> Cancelled: terminal cancellation
-    Streaming --> Completed: terminal completion
-    Streaming --> Failed: terminal failure
-    Streaming --> Cancelled: terminal cancellation
+    Active --> Completed: terminal completion
+    Active --> Failed: terminal failure
+    Active --> Cancelled: terminal cancellation
     Completed --> [*]
     Failed --> [*]
     Cancelled --> [*]
