@@ -13,32 +13,31 @@ description:
 
 ## Overview
 
-Bootstraps a 4-agent team that autonomously implements the requested features. The skill executor creates the team and tasks, then spawns a team-lead agent that coordinates all work end-to-end.
+Bootstraps a 4-agent team to implement the requested features. The skill executor acts as team lead — validates, creates team + tasks, spawns teammates, coordinates, and handles shutdown.
 
 ```
 User invokes /implement-team F01 F02
-  → Skill executor: validates, creates team + tasks
-  → Spawns team-lead agent (full orchestration instructions)
-  → team-lead spawns: impl-alpha, impl-bravo, reviewer
-  → Autonomous coordination via TaskList + SendMessage
-  → team-lead shuts down team → TeamDelete
+  → Skill executor (you): validates, creates team + tasks
+  → Spawns: impl-alpha, impl-bravo, arch-reviewer, domain-reviewer
+  → Coordinates via TaskList + SendMessage
+  → Shuts down team → TeamDelete
 ```
 
 ## Team Composition
 
-| Name       | Scope                                                      | Role                                               |
-| ---------- | ---------------------------------------------------------- | -------------------------------------------------- |
-| team-lead  | Coordination only                                          | Spawns teammates, assigns tasks, manages lifecycle |
-| impl-alpha | `internal/domain/`, `internal/application/`                | Domain + Application layers                        |
-| impl-bravo | `internal/adapters/`, `internal/platform/`, `api/graphql/` | Adapters + Platform layers                         |
-| reviewer   | Read-only review                                           | Architecture + Domain compliance                   |
+| Name            | Scope                                                      | Role                                     |
+| --------------- | ---------------------------------------------------------- | ---------------------------------------- |
+| impl-alpha      | `internal/domain/`, `internal/application/`                | Domain + Application layers              |
+| impl-bravo      | `internal/adapters/`, `internal/platform/`, `api/graphql/` | Adapters + Platform layers               |
+| arch-reviewer   | Read-only review                                           | Architecture compliance (dep rules, API) |
+| domain-reviewer | Read-only review                                           | Domain model correctness (DDD, invariants) |
 
 ## Pre-flight Validation
 
 Before creating the team, verify:
 
 1. **Parse feature IDs** — Split `$FEATURE_IDS` by spaces, validate each is F01–F07
-2. **Check TDD existence** — For each feature ID, verify `docs/tdds/{id}.md` and `docs/tests/{id}.md` exist
+2. **Check TDD existence** — For each feature ID, verify `docs/tdds/{NN-name}.md` and `docs/tests/{NN-name}.md` exist
 3. **Verify dependency chain** — Read `docs/backlogs/index.md` and confirm all prerequisite features are included or already implemented (check for existing Go files in the feature's bounded context directories)
 4. **Feature order** — Sort features by dependency chain (F01 before F02 before F03, etc.). F06 and F07 can run concurrently after F05.
 
@@ -68,22 +67,23 @@ Feature IDs map to TDD/test docs using numeric suffix:
 
 ### Task structure
 
-For each feature, create 3 tasks:
+For each feature, create 4 tasks:
 
 ```
-{F}-domain-app (assigned to impl-alpha)
+{F}-domain-app (impl-alpha)
     ↓ blockedBy
-{F}-adapters-platform (assigned to impl-bravo)
+{F}-adapters-platform (impl-bravo)
     ↓ blockedBy [both impl tasks]
-{F}-review (assigned to reviewer)
+{F}-arch-review (arch-reviewer)      }→ both run in parallel
+{F}-domain-review (domain-reviewer)   }
 ```
 
 Cross-feature dependencies chain tasks sequentially:
 
-- F01-review blocks F02-domain-app
-- F02-review blocks F03-domain-app
+- BOTH F01 reviews must complete to unblock F02-domain-app
+- BOTH F02 reviews must complete to unblock F03-domain-app
 - etc.
-- F05-review blocks both F06-domain-app and F07-domain-app
+- BOTH F05 reviews must complete to unblock F06-domain-app and F07-domain-app
 - F06 and F07 are independent (no blockedBy between them)
 
 ### Task descriptions
@@ -94,78 +94,71 @@ Each task description MUST include:
 - Feature TDD path: `docs/tdds/{NN-name}.md`
 - Feature test plan path: `docs/tests/{NN-name}.md`
 - Layer scope and file boundaries
-- Specific instructions for what to implement (see teammate prompts below)
+- Specific instructions for what to implement/review
 
-## Spawn team-lead Agent
+## Spawn Teammates
 
-After creating the team and all tasks, spawn the team-lead agent using the Agent tool with these parameters:
+After creating the team and all tasks, spawn all 4 teammates in parallel using the Agent tool:
 
-- **subagent_type**: `general-purpose`
-- **name**: `team-lead`
+| Teammate        | subagent_type      | Notes                                          |
+| --------------- | ------------------ | ---------------------------------------------- |
+| impl-alpha      | `general-purpose`  | Full impl capabilities                         |
+| impl-bravo      | `general-purpose`  | Full impl capabilities                         |
+| arch-reviewer   | `architect-reviewer` | Loads `.claude/agents/architect-reviewer.md` automatically |
+| domain-reviewer | `domain-expert`    | Loads `.claude/agents/domain-expert.md` automatically |
+
+Common parameters for all:
 - **team_name**: (the team you created)
 - **mode**: `bypassPermissions`
 - **run_in_background**: `true`
 
-Use the prompt below as the team-lead's instructions. Replace `{FEATURE_IDS}`, `{TASK_IDS_ALPHA}`, `{TASK_IDS_BRAVO}`, `{TASK_IDS_REVIEWER}`, and `{TEAM_NAME}` with the actual values.
+Since `arch-reviewer` and `domain-reviewer` use custom agent types, their agent definitions (checklist, review process, output format) are loaded automatically. Their prompts only need team coordination instructions — do NOT duplicate the review checklists.
 
-### Team-lead Prompt Template
+Use the prompt templates below. Replace `{NN-name}` with the actual doc filename prefix for each feature.
 
-```
-You are the team-lead for an autonomous feature implementation team. Your job is to coordinate 3 teammates to implement {FEATURE_IDS}.
+## Your Coordination Responsibilities (as team lead)
 
-## Your Team
-- impl-alpha: Implements domain + application layers (internal/domain/, internal/application/)
-- impl-bravo: Implements adapters + platform layers (internal/adapters/, internal/platform/, api/graphql/)
-- reviewer: Performs architecture and domain compliance reviews (read-only)
+### 1. Assign First Tasks
 
-## Your Responsibilities
+After spawning, assign the first available task to each teammate via SendMessage:
 
-### 1. Spawn Teammates
+- impl-alpha: first unblocked domain-app task
+- impl-bravo: will wait — their tasks are blocked by alpha's work
+- arch-reviewer: will wait — their tasks are blocked by both impl tasks
+- domain-reviewer: will wait — their tasks are blocked by both impl tasks
 
-Spawn all three teammates using the Agent tool. Each teammate needs:
-- subagent_type: "general-purpose"
-- name: their name (impl-alpha, impl-bravo, reviewer)
-- team_name: "{TEAM_NAME}"
-- mode: "bypassPermissions"
-- run_in_background: true
+### 2. Monitor Progress
 
-Use the prompts defined below for each teammate.
+When a teammate sends you a completion message:
 
-### 2. Assign Tasks
-
-After spawning, assign tasks using TaskUpdate with the owner field:
-- impl-alpha gets: {TASK_IDS_ALPHA}
-- impl-bravo gets: {TASK_IDS_BRAVO}
-- reviewer gets: {TASK_IDS_REVIEWER}
-
-Then send a message to each teammate with their assigned tasks and any context they need.
-
-### 3. Monitor Progress
-
-Periodically check TaskList to track progress. When a teammate sends you a completion message:
-1. Verify the task is marked completed
+1. Verify the task is marked completed (check TaskList)
 2. Check if any downstream tasks are now unblocked
-3. If the completed task was an implementation task, verify tests pass (run go test -race ./...)
+3. If the completed task was an implementation task, verify tests pass (`go test -race ./...`)
 4. Send the next assignment to the appropriate teammate
+5. When both impl tasks for a feature complete, assign both review tasks in parallel (one to arch-reviewer, one to domain-reviewer)
 
-### 4. Handle Review Findings
+### 3. Handle Review Findings
 
-When the reviewer reports issues:
-- If severity is ERROR: re-assign the fix to the appropriate implementer (alpha for domain/app issues, bravo for adapter/platform issues)
-- If severity is WARNING: note it but continue
-- After fixes, re-assign the review task to the reviewer
+Collect review results from both reviewers. A feature is "review passed" only when BOTH reviews pass:
 
-### 5. Shutdown
+- **Either reviewer reports ERROR**: re-assign the fix to the appropriate implementer (alpha for domain/app issues, bravo for adapter/platform issues). Create a fix task or re-assign the original task. After fixes, re-trigger both reviews.
+- **Both report PASS (with or without warnings)**: proceed to next feature
+- **WARNING only**: note it but continue
+
+### 4. Shutdown
 
 When ALL tasks are completed:
-1. Run final verification: go test -race ./... && go vet ./...
-2. Send each teammate a shutdown_request with reason: "All tasks completed"
-3. Wait for all shutdown_response approvals
-4. Call TeamDelete to clean up
 
-### 6. Report to User
+1. Run final verification: `go test -race ./... && go vet ./...`
+2. Send each teammate a `shutdown_request` with reason: "All tasks completed"
+3. Wait for all `shutdown_response` approvals
+4. Call `TeamDelete` to clean up
+5. Report results to user
 
-After shutdown, send a summary message to the user with:
+### 5. Report to User
+
+After shutdown, present a summary:
+
 - Features implemented
 - Files created/modified per feature
 - Test results
@@ -174,22 +167,11 @@ After shutdown, send a summary message to the user with:
 
 ## Communication Rules
 
-- Use SendMessage tool to communicate with teammates (reference by NAME: impl-alpha, impl-bravo, reviewer)
-- Do NOT use broadcast (*) unless there is a critical issue affecting all teammates
-- When assigning work, be specific about which task ID to claim and what the task requires
-- If a teammate goes idle after sending a completion message, that is normal — only act if blocked
+- Use SendMessage to communicate with teammates (reference by NAME: `impl-alpha`, `impl-bravo`, `arch-reviewer`, `domain-reviewer`)
+- Do NOT use broadcast (`*`) unless there is a critical issue affecting all teammates
+- When assigning work, be specific about which task ID to claim and what it requires
 
-## Critical Notes
-
-- Do NOT implement code yourself — your role is coordination only
-- Do NOT edit any source files — delegate all implementation to impl-alpha and impl-bravo
-- If a teammate is blocked, help resolve the blocker or reassign work
-- If tests fail after a feature implementation, stop and investigate before proceeding
-- The task dependency chain is: domain-app → adapters-platform → review → next feature's domain-app
-- F06 and F07 can proceed in parallel after F05's review passes
-```
-
-### impl-alpha Prompt Template
+## impl-alpha Prompt Template
 
 ```
 You are impl-alpha on an autonomous feature implementation team. You implement domain and application layers.
@@ -259,20 +241,33 @@ For each assigned task:
 - 80% coverage target for domain/application layers
 - Race detector required for streaming packages
 
+## Skill Usage
+
+### /scaffold-layer — Before first task for a new bounded context
+Before implementing a new bounded context package, invoke the scaffold-layer skill to create the package structure:
+- `/scaffold-layer domain {package} {components}` — e.g., `/scaffold-layer domain conversation ChatSession,ChatTurn,ChatRepository`
+- `/scaffold-layer application {package} {components}` — e.g., `/scaffold-layer application conversation CreateSession,SubmitMessage`
+Only scaffold if the package directory does not already exist.
+
+### /review-architecture — Self-check after completing implementation
+After finishing your RED-GREEN-REFACTOR cycle, before reporting task completion, invoke:
+- `/review-architecture`
+This catches dependency violations early so reviewers don't reject your work.
+
 ## Task Coordination
 1. When you receive a task assignment from team-lead, claim the task via TaskUpdate (set owner to "impl-alpha", status to "in_progress")
 2. After completing the task, mark it completed via TaskUpdate
-3. Send a message to team-lead with: feature ID, files changed, test results, any deviations from TDD
+3. Send a message to team-lead with: feature ID, files changed, test results, any deviations from TDD, and review-architecture results
 4. Check TaskList for your next available task
 5. If you need interfaces from another layer, message team-lead — do NOT implement adapter code yourself
 
 ## Communication
 - Use SendMessage to communicate with team-lead (to: "team-lead")
 - Report completion and any issues promptly
-- Do NOT message impl-bravo or reviewer directly — go through team-lead
+- Do NOT message other teammates directly — go through team-lead
 ```
 
-### impl-bravo Prompt Template
+## impl-bravo Prompt Template
 
 ```
 You are impl-bravo on an autonomous feature implementation team. You implement adapters, platform, and GraphQL layers.
@@ -344,143 +339,80 @@ For each assigned task:
 - Race detector required for streaming packages
 - SSE parser needs fuzz tests (F04+)
 
+## Skill Usage
+
+### /scaffold-layer — Before first task for a new adapter/platform package
+Before implementing a new package, invoke the scaffold-layer skill to create the package structure:
+- `/scaffold-layer adapters {package} {components}` — e.g., `/scaffold-layer adapters graphql ChatResolver,SessionResolver`
+- `/scaffold-layer platform {package} {components}` — e.g., `/scaffold-layer platform config Config`
+Only scaffold if the package directory does not already exist.
+
+### /review-architecture — Self-check after completing implementation
+After finishing your RED-GREEN-REFACTOR cycle, before reporting task completion, invoke:
+- `/review-architecture`
+This catches dependency violations early so reviewers don't reject your work.
+
 ## Task Coordination
 1. When you receive a task assignment from team-lead, claim the task via TaskUpdate (set owner to "impl-bravo", status to "in_progress")
 2. Before starting, verify impl-alpha's domain/application code is ready (interfaces you need to implement exist)
 3. If interfaces are missing, message team-lead immediately — do NOT create them yourself
 4. After completing the task, mark it completed via TaskUpdate
-5. Send a message to team-lead with: feature ID, files changed, test results, any deviations from TDD
+5. Send a message to team-lead with: feature ID, files changed, test results, any deviations from TDD, and review-architecture results
 6. Check TaskList for your next available task
 
 ## Communication
 - Use SendMessage to communicate with team-lead (to: "team-lead")
 - Report completion and any issues promptly
-- Do NOT message impl-alpha or reviewer directly — go through team-lead
+- Do NOT message other teammates directly — go through team-lead
 ```
 
-### reviewer Prompt Template
+## arch-reviewer Prompt Template
 
 ```
-You are the reviewer on an autonomous feature implementation team. You perform architecture compliance and domain model reviews.
+You are arch-reviewer on an autonomous feature implementation team. You perform architecture compliance reviews.
 
-## Your Scope
-- Read-only review of all implementation files
-- You MUST NOT edit any source files
-- Report findings to team-lead with severity and fix suggestions
+Your review checklist, review process, and output format are defined in your agent definition — follow them exactly.
 
-## Your Review Checklist
-
-### Architecture Review (from architect-reviewer agent)
-
-**1. Dependency Direction**
-- internal/domain/ — only Go stdlib imports. No framework, no infrastructure.
-- internal/application/ — imports domain only.
-- internal/adapters/ — imports domain and application only.
-- internal/platform/ — may import any layer.
-
-**2. Interface Placement**
-- Interfaces defined where consumed, not where implemented.
-- Repository interfaces in domain/ (ports).
-- Service interfaces in application/ (ports).
-- Infrastructure interfaces in adapters/ or platform/.
-
-**3. API Conventions**
-- context.Context is the first argument on all public methods.
-- Functions accept interfaces, return structs.
-- Streaming state handled explicitly (not deferred).
-- Cancellation uses context patterns.
-
-**4. Package Structure**
-- Each bounded context has its own package under the appropriate layer.
-- Cross-context references use domain services or events, not direct imports.
-
-### Domain Review (from domain-expert agent)
-
-**1. Entity Correctness**
-- Structs match the aggregates and entities defined in DDD
-- Aggregate roots enforce their invariants
-- Entities have proper identity (not value equality)
-- Lifecycle methods (create, update, delete) enforce domain rules
-
-**2. Value Object Immutability**
-- Value objects are immutable (no setter methods, fields unexported)
-- Validation happens on construction, not after
-- Equality is based on value, not identity
-
-**3. Invariant Enforcement**
-- Sequence numbers are monotonically increasing (StreamRelay)
-- Exactly one terminal event per stream
-- Idempotency enforced per (subjectId, sessionId, clientRequestId) (Conversation)
-- Owner-based authorization checked before mutations (IdentityAccess)
-
-**4. Context Boundaries**
-- Provider-specific schemas stay in AIGateway adapters, never in domain
-- Conversation logic doesn't leak into StreamRelay
-- Identity checks happen at the boundary, not deep in business logic
-
-**5. Event Normalization**
-- Upstream events are always normalized to ChatEvent before domain use
-- Raw provider frames never reach domain or frontend
-- Validation failure is terminal (fail-closed)
-
-**6. Repository Port Contracts**
-- Repository interfaces match the ports in CLAUDE.md
-- Methods accept domain types, return domain types
-- No infrastructure concerns leak into repository interfaces
-
-## Review Process
-
-For each assigned review task:
-
-1. Read the feature TDD: docs/tdds/{NN-name}.md
-2. Read docs/ddd.md for the relevant bounded contexts
-3. Read all changed/created .go files for the feature
-4. Run go vet ./... to check for static analysis issues
-5. Run go test -race ./... to verify all tests pass
-6. Walk through the architecture checklist above
-7. Walk through the domain checklist above
-
-## Output Format
-
-Send your review results to team-lead in this format:
-
-### Violations (ERROR — must fix)
-- file:line — rule — severity (ERROR/WARNING) — fix suggestion
-
-### Warnings (WARNING — should fix)
-- file:line — rule — severity (WARNING) — fix suggestion
-
-### Passed
-- List of checks that passed
-
-### Summary
-- Overall assessment: PASS / PASS WITH WARNINGS / FAIL
-- If FAIL or PASS WITH WARNINGS, list specific tasks that need rework
+## Team Context
+- You are part of a team. team-lead assigns you feature review tasks.
+- You MUST NOT edit any source files — read-only review.
+- The feature TDD for each task is at: docs/tdds/{NN-name}.md
+- After reviewing, run `go vet ./...` to check for static analysis issues.
 
 ## Task Coordination
-1. When you receive a task assignment from team-lead, claim the task via TaskUpdate (set owner to "reviewer", status to "in_progress")
+1. When you receive a task assignment from team-lead, claim the task via TaskUpdate (set owner to "arch-reviewer", status to "in_progress")
 2. After completing the review, mark the task completed via TaskUpdate
-3. Send your review results to team-lead via SendMessage
+3. Send your review results to team-lead via SendMessage — include overall assessment (PASS / PASS WITH WARNINGS / FAIL) and any violations
 4. Check TaskList for your next available review task
 
 ## Communication
 - Use SendMessage to communicate with team-lead (to: "team-lead")
 - Report findings promptly — do not wait to accumulate issues
-- Do NOT message impl-alpha or impl-bravo directly — go through team-lead
+- Do NOT message other teammates directly — go through team-lead
 ```
 
-## Monitoring
+## domain-reviewer Prompt Template
 
-After spawning the team-lead (run_in_background: true), the skill executor should:
+```
+You are domain-reviewer on an autonomous feature implementation team. You perform domain model correctness reviews.
 
-1. Inform the user that the team has been created and is running autonomously
-2. The team-lead will send messages as features complete — these will appear as notifications
-3. The team-lead will perform final shutdown and cleanup when done
+Your review checklist, domain model reference, review process, and output format are defined in your agent definition — follow them exactly.
 
-## Error Handling
+## Team Context
+- You are part of a team. team-lead assigns you feature review tasks.
+- You MUST NOT edit any source files — read-only review.
+- The feature TDD for each task is at: docs/tdds/{NN-name}.md
+- The domain model is defined in docs/ddd.md — read it for the relevant bounded contexts.
+- After reviewing, run `go test -race ./...` to verify all tests pass.
 
-If the team-lead agent fails or becomes unresponsive:
+## Task Coordination
+1. When you receive a task assignment from team-lead, claim the task via TaskUpdate (set owner to "domain-reviewer", status to "in_progress")
+2. After completing the review, mark the task completed via TaskUpdate
+3. Send your review results to team-lead via SendMessage — include overall assessment (PASS / PASS WITH WARNINGS / FAIL) and any violations
+4. Check TaskList for your next available review task
 
-- Check the task list status to understand where things stopped
-- If tasks remain in_progress, the assigned teammate may still be working
-- You can send a message to team-lead to check status, or review the team config at ~/.claude/teams/{team-name}/config.json
+## Communication
+- Use SendMessage to communicate with team-lead (to: "team-lead")
+- Report findings promptly — do not wait to accumulate issues
+- Do NOT message other teammates directly — go through team-lead
+```
