@@ -1,0 +1,24 @@
+# gqlgen configuration for the AI Chat BFF
+schema:
+  - api/graphql/schema.graphql
+
+exec:
+  filename: internal/generated/gql/generated.go
+  package: gql
+
+model:
+  filename: internal/generated/gql/model/models_gen.go
+  package: model
+
+resolver:
+  layout: single-file
+  filename: internal/generated/gql/resolver.go
+  type: Resolver
+
+models:
+  DateTime:
+    model:
+      - github.com/99designs/gqlgen/graphql.Time
+  JSON:
+    model:
+      - github.com/99designs/gqlgen/graphql.Map
