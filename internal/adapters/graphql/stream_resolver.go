@@ -163,6 +163,8 @@ func (r *StreamResolver) subscriptionLoop(
 
 // CancelStream cancels an active chat stream.
 // The caller must be the owner of the stream.
+// Returns (true, nil) if the stream was cancelled by this request.
+// Returns (false, nil) if the stream was already terminal (idempotent no-op).
 func (r *StreamResolver) CancelStream(ctx context.Context, streamID string) (bool, error) {
 	subject, err := RequireSubject(ctx)
 	if err != nil {
@@ -185,17 +187,23 @@ func (r *StreamResolver) CancelStream(ctx context.Context, streamID string) (boo
 		return false, identityaccess.ErrUnauthorized
 	}
 
+	// F06: Check if stream was already terminal before cancellation
+	// This allows us to return false for idempotent no-op case
+	wasAlreadyTerminal := !stream.CanCancel()
+
 	// Check if coordinator is available
 	if r.coordinator == nil {
 		return false, domainstreamrelay.ErrStreamNotFound
 	}
 
-	// Cancel the stream via coordinator
+	// Cancel the stream via coordinator (idempotent)
 	if err := r.coordinator.CancelStream(ctx, streamID); err != nil {
 		return false, err
 	}
 
-	return true, nil
+	// Return false if stream was already terminal (idempotent no-op)
+	// Return true if stream was cancelled by this request
+	return !wasAlreadyTerminal, nil
 }
 
 // domainEventToGraphQLEvent converts a domain ChatEvent to a GraphQL ChatEvent.

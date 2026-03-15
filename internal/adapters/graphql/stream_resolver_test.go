@@ -144,10 +144,15 @@ func TestStreamResolver_CancelStream_AlreadyTerminal(t *testing.T) {
 		t.Fatalf("Failed to save stream: %v", err)
 	}
 
-	// Cancellation of terminal stream should return ErrStreamTerminal
-	_, err := resolver.CancelStream(ctx, "stream_123")
-	if err != domainstreamrelay.ErrStreamTerminal {
-		t.Errorf("expected ErrStreamTerminal, got %v", err)
+	// Cancellation of terminal stream is idempotent:
+	// - returns nil error (success)
+	// - returns false for cancelled (stream was already terminal)
+	cancelled, err := resolver.CancelStream(ctx, "stream_123")
+	if err != nil {
+		t.Errorf("expected nil error for idempotent cancel, got %v", err)
+	}
+	if cancelled {
+		t.Error("expected cancelled=false for already-terminal stream, got true")
 	}
 }
 

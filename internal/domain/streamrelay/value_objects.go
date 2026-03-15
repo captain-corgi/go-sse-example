@@ -194,3 +194,75 @@ func (f *FailureReason) GetMessage() string {
 func (f *FailureReason) IsDisplaySafe() bool {
 	return true
 }
+
+// F06: StreamTimeout configuration
+
+// StreamTimeout holds timeout configuration for stream operations.
+type StreamTimeout struct {
+	connectTimeout time.Duration // Max time to wait for upstream connection
+	idleTimeout    time.Duration // Max time without events before timeout
+}
+
+// DefaultStreamTimeout returns the default timeout configuration.
+// Connect timeout: 30 seconds, Idle timeout: 60 seconds.
+func DefaultStreamTimeout() *StreamTimeout {
+	return &StreamTimeout{
+		connectTimeout: 30 * time.Second,
+		idleTimeout:    60 * time.Second,
+	}
+}
+
+// NewStreamTimeout creates a new StreamTimeout with validation.
+// Timeouts must be positive and idleTimeout must be >= connectTimeout.
+func NewStreamTimeout(connectTimeout, idleTimeout time.Duration) (*StreamTimeout, error) {
+	if connectTimeout <= 0 {
+		return nil, ErrInvalidTimeout
+	}
+	if idleTimeout <= 0 {
+		return nil, ErrInvalidTimeout
+	}
+	if idleTimeout < connectTimeout {
+		return nil, ErrInvalidTimeout
+	}
+
+	return &StreamTimeout{
+		connectTimeout: connectTimeout,
+		idleTimeout:    idleTimeout,
+	}, nil
+}
+
+// ConnectTimeout returns the maximum time to wait for upstream connection.
+func (t *StreamTimeout) ConnectTimeout() time.Duration {
+	return t.connectTimeout
+}
+
+// IdleTimeout returns the maximum time without events before timeout.
+func (t *StreamTimeout) IdleTimeout() time.Duration {
+	return t.idleTimeout
+}
+
+// F06: Cancellation result
+
+// CancellationResult represents the outcome of a cancellation request.
+type CancellationResult struct {
+	wasCancelled bool
+	reason       string
+}
+
+// NewCancellationResult creates a new CancellationResult.
+func NewCancellationResult(wasCancelled bool, reason string) *CancellationResult {
+	return &CancellationResult{
+		wasCancelled: wasCancelled,
+		reason:       reason,
+	}
+}
+
+// WasCancelled returns true if the stream was cancelled by this request.
+func (r *CancellationResult) WasCancelled() bool {
+	return r.wasCancelled
+}
+
+// Reason returns the reason for the cancellation or why it wasn't cancelled.
+func (r *CancellationResult) Reason() string {
+	return r.reason
+}

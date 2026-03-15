@@ -1224,3 +1224,592 @@ func TestStreamCoordinator_OnEvent_StreamFailed(t *testing.T) {
 		}
 	})
 }
+
+// F06: TimeoutService tests
+
+func TestTimeoutService_CheckIdleTimeout(t *testing.T) {
+	t.Run("returns false for active stream with recent events", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-123")
+		stream.MarkStarted()
+		stream.RecordEvent() // Recent activity
+
+		timeouts := streamrelay.DefaultStreamTimeout()
+		service := NewTimeoutService(
+			&mockStreamRepository{},
+			&mockStreamEventStore{},
+			&mockStreamPublisher{},
+			timeouts,
+		)
+
+		if service.CheckIdleTimeout(stream) {
+			t.Errorf("active stream should not be idle")
+		}
+	})
+
+	t.Run("returns true for idle stream", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-123")
+		stream.MarkStarted()
+
+		// Create a timeout configuration with very short idle timeout
+		// Note: idleTimeout must be >= connectTimeout
+		timeouts, err := streamrelay.NewStreamTimeout(1*time.Nanosecond, 1*time.Nanosecond)
+		if err != nil {
+			t.Fatalf("NewStreamTimeout failed: %v", err)
+		}
+
+		service := NewTimeoutService(
+			&mockStreamRepository{},
+			&mockStreamEventStore{},
+			&mockStreamPublisher{},
+			timeouts,
+		)
+
+		// Wait to ensure timeout is exceeded
+		time.Sleep(2 * time.Nanosecond)
+
+		if !service.CheckIdleTimeout(stream) {
+			t.Errorf("idle stream should be timed out")
+		}
+	})
+
+	t.Run("returns false for terminal stream", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-123")
+		stream.MarkCompleted()
+
+		timeouts := streamrelay.DefaultStreamTimeout()
+		service := NewTimeoutService(
+			&mockStreamRepository{},
+			&mockStreamEventStore{},
+			&mockStreamPublisher{},
+			timeouts,
+		)
+
+		if service.CheckIdleTimeout(stream) {
+			t.Errorf("terminal stream should not be subject to idle timeout")
+		}
+	})
+
+	t.Run("returns false for nil stream", func(t *testing.T) {
+		timeouts := streamrelay.DefaultStreamTimeout()
+		service := NewTimeoutService(
+			&mockStreamRepository{},
+			&mockStreamEventStore{},
+			&mockStreamPublisher{},
+			timeouts,
+		)
+
+		if service.CheckIdleTimeout(nil) {
+			t.Errorf("nil stream should not be timed out")
+		}
+	})
+}
+
+func TestTimeoutService_HandleIdleTimeout(t *testing.T) {
+	t.Run("terminates timed out stream", func(t *testing.T) {
+		streamId := "stream-timeout"
+		stream := mustNewStream(streamId, "turn-123", "user-123")
+		stream.MarkStarted()
+
+		// Create a very short timeout (both timeouts must be equal, idle >= connect)
+		timeouts, err := streamrelay.NewStreamTimeout(1*time.Nanosecond, 1*time.Nanosecond)
+		if err != nil {
+			t.Fatalf("NewStreamTimeout failed: %v", err)
+		}
+
+		streamRepo := &mockStreamRepository{
+			streams: map[string]*streamrelay.ChatStream{
+				streamId: stream,
+			},
+		}
+
+		service := NewTimeoutService(
+			streamRepo,
+			&mockStreamEventStore{},
+			&mockStreamPublisher{},
+			timeouts,
+		)
+
+		// Wait to ensure timeout is exceeded
+		time.Sleep(2 * time.Nanosecond)
+
+		// Handle timeout
+		err = service.HandleIdleTimeout(context.Background(), streamId)
+		if err != nil {
+			t.Fatalf("HandleIdleTimeout failed: %v", err)
+		}
+
+		// Verify stream is now failed
+		updatedStream, err := streamRepo.GetStream(context.Background(), streamId)
+		if err != nil {
+			t.Fatalf("GetStream failed: %v", err)
+		}
+
+		if updatedStream.Status() != streamrelay.StreamStatusFailed {
+			t.Errorf("Status = %v, want %v", updatedStream.Status(), streamrelay.StreamStatusFailed)
+		}
+
+		if updatedStream.TerminalFailureReason() != streamrelay.FailureCodeUpstreamTimeout {
+			t.Errorf("TerminalFailureReason = %v, want %v",
+				updatedStream.TerminalFailureReason(), streamrelay.FailureCodeUpstreamTimeout)
+		}
+	})
+
+	t.Run("is idempotent for terminal streams", func(t *testing.T) {
+		streamId := "stream-terminal"
+		stream := mustNewStream(streamId, "turn-123", "user-123")
+		stream.MarkCompleted()
+
+		streamRepo := &mockStreamRepository{
+			streams: map[string]*streamrelay.ChatStream{
+				streamId: stream,
+			},
+		}
+
+		timeouts := streamrelay.DefaultStreamTimeout()
+		service := NewTimeoutService(
+			streamRepo,
+			&mockStreamEventStore{},
+			&mockStreamPublisher{},
+			timeouts,
+		)
+
+		// Handle timeout on already terminal stream
+		err := service.HandleIdleTimeout(context.Background(), streamId)
+		if err != nil {
+			t.Fatalf("HandleIdleTimeout failed: %v", err)
+		}
+
+		// Stream should remain completed
+		updatedStream, err := streamRepo.GetStream(context.Background(), streamId)
+		if err != nil {
+			t.Fatalf("GetStream failed: %v", err)
+		}
+
+		if updatedStream.Status() != streamrelay.StreamStatusCompleted {
+			t.Errorf("Status = %v, should remain completed", updatedStream.Status())
+		}
+	})
+
+	t.Run("does not terminate non-idle streams", func(t *testing.T) {
+		streamId := "stream-active"
+		stream := mustNewStream(streamId, "turn-123", "user-123")
+		stream.MarkStarted()
+		stream.RecordEvent() // Recent activity
+
+		streamRepo := &mockStreamRepository{
+			streams: map[string]*streamrelay.ChatStream{
+				streamId: stream,
+			},
+		}
+
+		timeouts := streamrelay.DefaultStreamTimeout()
+		service := NewTimeoutService(
+			streamRepo,
+			&mockStreamEventStore{},
+			&mockStreamPublisher{},
+			timeouts,
+		)
+
+		// Handle timeout
+		err := service.HandleIdleTimeout(context.Background(), streamId)
+		if err != nil {
+			t.Fatalf("HandleIdleTimeout failed: %v", err)
+		}
+
+		// Stream should remain active
+		updatedStream, err := streamRepo.GetStream(context.Background(), streamId)
+		if err != nil {
+			t.Fatalf("GetStream failed: %v", err)
+		}
+
+		if updatedStream.Status() != streamrelay.StreamStatusActive {
+			t.Errorf("Status = %v, should remain active", updatedStream.Status())
+		}
+	})
+}
+
+func TestTimeoutService_GetTimeouts(t *testing.T) {
+	t.Run("returns default timeouts when none provided", func(t *testing.T) {
+		service := NewTimeoutService(
+			&mockStreamRepository{},
+			&mockStreamEventStore{},
+			&mockStreamPublisher{},
+			nil, // No timeouts provided
+		)
+
+		timeouts := service.GetTimeouts()
+		if timeouts.ConnectTimeout() != 30*time.Second {
+			t.Errorf("ConnectTimeout = %v, want 30s", timeouts.ConnectTimeout())
+		}
+		if timeouts.IdleTimeout() != 60*time.Second {
+			t.Errorf("IdleTimeout = %v, want 60s", timeouts.IdleTimeout())
+		}
+	})
+
+	t.Run("returns provided timeouts", func(t *testing.T) {
+		timeouts, _ := streamrelay.NewStreamTimeout(10*time.Second, 30*time.Second)
+		service := NewTimeoutService(
+			&mockStreamRepository{},
+			&mockStreamEventStore{},
+			&mockStreamPublisher{},
+			timeouts,
+		)
+
+		retrieved := service.GetTimeouts()
+		if retrieved.ConnectTimeout() != 10*time.Second {
+			t.Errorf("ConnectTimeout = %v, want 10s", retrieved.ConnectTimeout())
+		}
+		if retrieved.IdleTimeout() != 30*time.Second {
+			t.Errorf("IdleTimeout = %v, want 30s", retrieved.IdleTimeout())
+		}
+	})
+}
+
+// F06: Idempotent cancellation tests
+
+func TestStreamCoordinator_CancelStream_Idempotency(t *testing.T) {
+	t.Run("double cancel is idempotent", func(t *testing.T) {
+		streamId := "stream-cancel-test"
+		stream := mustNewStream(streamId, "turn-123", "user-123")
+		stream.MarkStarted()
+
+		// Use a shared map that the save function can update
+		sharedStreams := make(map[string]*streamrelay.ChatStream)
+		sharedStreams[streamId] = stream
+
+		streamRepo := &mockStreamRepository{
+			getStreamFunc: func(ctx context.Context, sid string) (*streamrelay.ChatStream, error) {
+				s, ok := sharedStreams[sid]
+				if !ok {
+					return nil, streamrelay.ErrStreamNotFound
+				}
+				return s, nil
+			},
+			saveStreamFunc: func(ctx context.Context, s *streamrelay.ChatStream) error {
+				// Update the shared map to reflect the save
+				sharedStreams[s.StreamID()] = s
+				return nil
+			},
+		}
+
+		authorizer := &mockAuthorizer{}
+		authorizer.canAccessStreamFunc = func(ctx context.Context, subject *identityaccess.Subject, streamId string) error {
+			return nil
+		}
+
+		aiClient := &mockAIStreamClient{}
+		aiClient.cancelStreamFunc = func(ctx context.Context, streamId string) error {
+			return nil
+		}
+
+		eventStore := &mockStreamEventStore{}
+		publisher := &mockStreamPublisher{}
+		chatRepo := &mockChatRepository{}
+
+		coordinator := NewStreamCoordinator(
+			aiClient,
+			nil,
+			eventStore,
+			publisher,
+			streamRepo,
+			chatRepo,
+			"test-worker",
+		)
+
+		ctx := context.Background()
+
+		// First cancel
+		err := coordinator.CancelStream(ctx, streamId)
+		if err != nil {
+			t.Fatalf("first CancelStream failed: %v", err)
+		}
+
+		// Verify stream is cancelled
+		savedStream, err := streamRepo.GetStream(ctx, streamId)
+		if err != nil {
+			t.Fatalf("GetStream failed: %v", err)
+		}
+		if savedStream.Status() != streamrelay.StreamStatusCancelled {
+			t.Errorf("Status = %v, want cancelled", savedStream.Status())
+		}
+
+		// Second cancel should be idempotent (no error)
+		err = coordinator.CancelStream(ctx, streamId)
+		if err != nil {
+			t.Errorf("second CancelStream should be idempotent, got error: %v", err)
+		}
+
+		// Stream should remain cancelled
+		savedStream, err = streamRepo.GetStream(ctx, streamId)
+		if err != nil {
+			t.Fatalf("GetStream failed: %v", err)
+		}
+		if savedStream.Status() != streamrelay.StreamStatusCancelled {
+			t.Errorf("Status = %v, should remain cancelled", savedStream.Status())
+		}
+	})
+}
+
+// F07: ObservabilityService tests
+
+type mockMetricsEmitter struct {
+	emitCounterFunc   func(ctx context.Context, name string, value float64, tags map[string]string) error
+	emitGaugeFunc     func(ctx context.Context, name string, value float64, tags map[string]string) error
+	emitHistogramFunc func(ctx context.Context, name string, value float64, tags map[string]string) error
+}
+
+func (m *mockMetricsEmitter) EmitCounter(ctx context.Context, name string, value float64, tags map[string]string) error {
+	if m.emitCounterFunc != nil {
+		return m.emitCounterFunc(ctx, name, value, tags)
+	}
+	return nil
+}
+
+func (m *mockMetricsEmitter) EmitGauge(ctx context.Context, name string, value float64, tags map[string]string) error {
+	if m.emitGaugeFunc != nil {
+		return m.emitGaugeFunc(ctx, name, value, tags)
+	}
+	return nil
+}
+
+func (m *mockMetricsEmitter) EmitHistogram(ctx context.Context, name string, value float64, tags map[string]string) error {
+	if m.emitHistogramFunc != nil {
+		return m.emitHistogramFunc(ctx, name, value, tags)
+	}
+	return nil
+}
+
+func TestObservabilityService_RecordStreamCreated(t *testing.T) {
+	t.Run("emits stream.created metric", func(t *testing.T) {
+		var emittedName string
+		var emittedValue float64
+		var emittedTags map[string]string
+
+		emitter := &mockMetricsEmitter{
+			emitCounterFunc: func(ctx context.Context, name string, value float64, tags map[string]string) error {
+				emittedName = name
+				emittedValue = value
+				emittedTags = tags
+				return nil
+			},
+		}
+
+		service := NewObservabilityService(emitter)
+		ctx := context.Background()
+
+		err := service.RecordStreamCreated(ctx, "stream-123", "turn-456", "user-789")
+		if err != nil {
+			t.Fatalf("RecordStreamCreated failed: %v", err)
+		}
+
+		if emittedName != "streamrelay.stream.created" {
+			t.Errorf("metric name = %v, want streamrelay.stream.created", emittedName)
+		}
+
+		if emittedValue != 1 {
+			t.Errorf("metric value = %v, want 1", emittedValue)
+		}
+
+		if emittedTags["stream_id"] != "stream-123" {
+			t.Errorf("tags[stream_id] = %v, want stream-123", emittedTags["stream_id"])
+		}
+
+		if emittedTags["turn_id"] != "turn-456" {
+			t.Errorf("tags[turn_id] = %v, want turn-456", emittedTags["turn_id"])
+		}
+
+		if emittedTags["subject_id"] != "user-789" {
+			t.Errorf("tags[subject_id] = %v, want user-789", emittedTags["subject_id"])
+		}
+	})
+
+	t.Run("handles nil emitter gracefully", func(t *testing.T) {
+		service := NewObservabilityService(nil)
+		ctx := context.Background()
+
+		err := service.RecordStreamCreated(ctx, "s", "t", "u")
+		if err != nil {
+			t.Errorf("should not error with nil emitter, got: %v", err)
+		}
+	})
+}
+
+func TestObservabilityService_RecordStreamCompleted(t *testing.T) {
+	t.Run("emits stream.completed metric with duration histogram", func(t *testing.T) {
+		var emittedCounter string
+		var emittedHistogram string
+		var emittedValue float64
+
+		emitter := &mockMetricsEmitter{
+			emitCounterFunc: func(ctx context.Context, name string, value float64, tags map[string]string) error {
+				emittedCounter = name
+				return nil
+			},
+			emitHistogramFunc: func(ctx context.Context, name string, value float64, tags map[string]string) error {
+				emittedHistogram = name
+				emittedValue = value
+				return nil
+			},
+		}
+
+		service := NewObservabilityService(emitter)
+		ctx := context.Background()
+		duration := 1500 * time.Millisecond
+
+		err := service.RecordStreamCompleted(ctx, "s", "t", "u", duration)
+		if err != nil {
+			t.Fatalf("RecordStreamCompleted failed: %v", err)
+		}
+
+		if emittedCounter != "streamrelay.stream.completed" {
+			t.Errorf("counter metric = %v, want streamrelay.stream.completed", emittedCounter)
+		}
+
+		if emittedHistogram != "streamrelay.stream.duration" {
+			t.Errorf("histogram metric = %v, want streamrelay.stream.duration", emittedHistogram)
+		}
+
+		if emittedValue != 1500 {
+			t.Errorf("histogram value = %v, want 1500", emittedValue)
+		}
+	})
+}
+
+func TestObservabilityService_RecordStreamFailed(t *testing.T) {
+	t.Run("emits stream.failed metric with failure code", func(t *testing.T) {
+		var emittedTags map[string]string
+
+		emitter := &mockMetricsEmitter{
+			emitCounterFunc: func(ctx context.Context, name string, value float64, tags map[string]string) error {
+				emittedTags = tags
+				return nil
+			},
+		}
+
+		service := NewObservabilityService(emitter)
+		ctx := context.Background()
+		duration := 500 * time.Millisecond
+
+		err := service.RecordStreamFailed(ctx, "s", "t", "u", "UPSTREAM_TIMEOUT", duration)
+		if err != nil {
+			t.Fatalf("RecordStreamFailed failed: %v", err)
+		}
+
+		if emittedTags["failure_code"] != "UPSTREAM_TIMEOUT" {
+			t.Errorf("tags[failure_code] = %v, want UPSTREAM_TIMEOUT", emittedTags["failure_code"])
+		}
+	})
+}
+
+func TestObservabilityService_RecordStreamCancelled(t *testing.T) {
+	t.Run("emits stream.cancelled metric", func(t *testing.T) {
+		var emittedName string
+
+		emitter := &mockMetricsEmitter{
+			emitCounterFunc: func(ctx context.Context, name string, value float64, tags map[string]string) error {
+				emittedName = name
+				return nil
+			},
+		}
+
+		service := NewObservabilityService(emitter)
+		ctx := context.Background()
+
+		err := service.RecordStreamCancelled(ctx, "s", "t", "u", 200*time.Millisecond)
+		if err != nil {
+			t.Fatalf("RecordStreamCancelled failed: %v", err)
+		}
+
+		if emittedName != "streamrelay.stream.cancelled" {
+			t.Errorf("metric name = %v, want streamrelay.stream.cancelled", emittedName)
+		}
+	})
+}
+
+func TestObservabilityService_RecordStreamTimedOut(t *testing.T) {
+	t.Run("emits stream.timed_out metric with timeout type", func(t *testing.T) {
+		var emittedTags map[string]string
+
+		emitter := &mockMetricsEmitter{
+			emitCounterFunc: func(ctx context.Context, name string, value float64, tags map[string]string) error {
+				emittedTags = tags
+				return nil
+			},
+		}
+
+		service := NewObservabilityService(emitter)
+		ctx := context.Background()
+
+		err := service.RecordStreamTimedOut(ctx, "s", "t", "u", "idle")
+		if err != nil {
+			t.Fatalf("RecordStreamTimedOut failed: %v", err)
+		}
+
+		if emittedTags["timeout_type"] != "idle" {
+			t.Errorf("tags[timeout_type] = %v, want idle", emittedTags["timeout_type"])
+		}
+	})
+}
+
+func TestObservabilityService_RecordValidationFailure(t *testing.T) {
+	t.Run("emits validation.failed metric with reason", func(t *testing.T) {
+		var emittedTags map[string]string
+
+		emitter := &mockMetricsEmitter{
+			emitCounterFunc: func(ctx context.Context, name string, value float64, tags map[string]string) error {
+				emittedTags = tags
+				return nil
+			},
+		}
+
+		service := NewObservabilityService(emitter)
+		ctx := context.Background()
+
+		err := service.RecordValidationFailure(ctx, "s", "t", "u", "invalid event schema")
+		if err != nil {
+			t.Fatalf("RecordValidationFailure failed: %v", err)
+		}
+
+		if emittedTags["reason"] != "invalid event schema" {
+			t.Errorf("tags[reason] = %v, want 'invalid event schema'", emittedTags["reason"])
+		}
+	})
+}
+
+func TestObservabilityService_RecordActiveStreams(t *testing.T) {
+	t.Run("emits active streams gauge", func(t *testing.T) {
+		var emittedName string
+		var emittedValue float64
+		var emittedTags map[string]string
+
+		emitter := &mockMetricsEmitter{
+			emitGaugeFunc: func(ctx context.Context, name string, value float64, tags map[string]string) error {
+				emittedName = name
+				emittedValue = value
+				emittedTags = tags
+				return nil
+			},
+		}
+
+		service := NewObservabilityService(emitter)
+		ctx := context.Background()
+
+		err := service.RecordActiveStreams(ctx, 42)
+		if err != nil {
+			t.Fatalf("RecordActiveStreams failed: %v", err)
+		}
+
+		if emittedName != "streamrelay.streams.active" {
+			t.Errorf("metric name = %v, want streamrelay.streams.active", emittedName)
+		}
+
+		if emittedValue != 42 {
+			t.Errorf("metric value = %v, want 42", emittedValue)
+		}
+
+		if emittedTags["state"] != "active" {
+			t.Errorf("tags[state] = %v, want active", emittedTags["state"])
+		}
+	})
+}
+

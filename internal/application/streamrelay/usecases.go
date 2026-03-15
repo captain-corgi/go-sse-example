@@ -401,6 +401,11 @@ func (c *StreamCoordinator) updateTurnStatus(ctx context.Context, turnID string,
 }
 
 // CancelStream cancels an active stream.
+// F06-TC04: owner cancels active stream
+// F06-TC05: foreign user cancel is denied (handled by authorization layer)
+//
+// This method is idempotent - calling it multiple times on the same stream
+// will not produce duplicate terminal events or errors.
 func (c *StreamCoordinator) CancelStream(ctx context.Context, streamID string) error {
 	// Load the stream
 	stream, err := c.streamRepo.GetStream(ctx, streamID)
@@ -408,18 +413,25 @@ func (c *StreamCoordinator) CancelStream(ctx context.Context, streamID string) e
 		return err
 	}
 
-	// Check if stream can be cancelled
-	if !stream.AcceptsEvent(streamrelay.StreamCancelled) {
-		return streamrelay.ErrStreamTerminal
+	// F06: Check if stream can be cancelled (idempotency check)
+	if !stream.CanCancel() {
+		// Stream is already terminal - this is a no-op for idempotency
+		// Return nil instead of error to allow safe retries
+		return nil
 	}
 
 	// Send cancellation to upstream
-	if err := c.aiClient.CancelStream(ctx, streamID); err != nil {
-		return err
+	// Note: Even if this fails, we proceed with local cancellation
+	// to ensure the stream is marked terminal.
+	_ = c.aiClient.CancelStream(ctx, streamID)
+
+	// Mark stream as cancelled (idempotent - only first call has effect)
+	if !stream.TryCancel() {
+		// Another goroutine cancelled the stream between our check and now
+		return nil
 	}
 
-	// Mark stream as cancelled
-	stream.MarkCancelled()
+	// Save stream state
 	if err := c.streamRepo.SaveStream(ctx, stream); err != nil {
 		return err
 	}
@@ -452,6 +464,9 @@ func (c *StreamCoordinator) OnEvent(ctx context.Context, streamID string, event 
 	if event.Sequence() <= stream.LastSequence() {
 		return streamrelay.ErrInvalidSequence
 	}
+
+	// F06: Record event timestamp for idle timeout detection
+	stream.RecordEvent()
 
 	// Append to event store
 	if err := c.eventStore.Append(ctx, event); err != nil {
@@ -853,4 +868,292 @@ func WithCorrelationStreamID(ctx context.Context, streamID string) context.Conte
 	ids, newCtx := getOrCreateCorrelationIDs(ctx)
 	ids.StreamID = streamID
 	return newCtx
+}
+
+// F06: Timeout handling
+
+// TimeoutService monitors streams for timeout conditions.
+//
+// Responsibilities:
+// - detect idle timeouts (no events for configured duration)
+// - terminate timed-out streams with appropriate failure codes
+// - coordinate with StreamCoordinator for timeout handling
+type TimeoutService struct {
+	streamRepo    streamrelay.StreamRepository
+	eventStore    streamrelay.StreamEventStore
+	publisher     streamrelay.StreamPublisher
+	timeouts      *streamrelay.StreamTimeout
+}
+
+// NewTimeoutService creates a new TimeoutService.
+func NewTimeoutService(
+	streamRepo streamrelay.StreamRepository,
+	eventStore streamrelay.StreamEventStore,
+	publisher streamrelay.StreamPublisher,
+	timeouts *streamrelay.StreamTimeout,
+) *TimeoutService {
+	if timeouts == nil {
+		timeouts = streamrelay.DefaultStreamTimeout()
+	}
+	return &TimeoutService{
+		streamRepo: streamRepo,
+		eventStore: eventStore,
+		publisher:  publisher,
+		timeouts:   timeouts,
+	}
+}
+
+// CheckIdleTimeout checks if a stream has exceeded the idle timeout.
+// F06-TC07: upstream idle timeout
+// Returns true if the stream should be terminated due to idle timeout.
+func (s *TimeoutService) CheckIdleTimeout(stream *streamrelay.ChatStream) bool {
+	if stream == nil {
+		return false
+	}
+	return stream.IsIdleTimeout(s.timeouts.IdleTimeout())
+}
+
+// HandleIdleTimeout terminates a stream that has exceeded the idle timeout.
+// This method is idempotent - calling it on an already-terminal stream is safe.
+func (s *TimeoutService) HandleIdleTimeout(ctx context.Context, streamID string) error {
+	stream, err := s.streamRepo.GetStream(ctx, streamID)
+	if err != nil {
+		return err
+	}
+
+	// Only handle timeout for non-terminal streams
+	if stream.Status().IsTerminal() {
+		return nil // Already terminal - idempotent
+	}
+
+	// Check if actually timed out
+	if !stream.IsIdleTimeout(s.timeouts.IdleTimeout()) {
+		return nil // Not timed out yet
+	}
+
+	// Create failure reason for timeout
+	fr, err := streamrelay.NewFailureReason(
+		streamrelay.FailureCodeUpstreamTimeout,
+		"Idle timeout - no events received",
+	)
+	if err != nil {
+		return err
+	}
+
+	// Mark stream as failed
+	stream.SetTerminalFailure(fr.GetCode())
+	if err := s.streamRepo.SaveStream(ctx, stream); err != nil {
+		return err
+	}
+
+	// Emit terminal event
+	data := map[string]any{
+		"failureCode":    fr.GetCode(),
+		"failureMessage": fr.GetMessage(),
+	}
+	chatEvent, err := streamrelay.NewChatEvent(
+		streamID,
+		stream.LastSequence()+1,
+		streamrelay.StreamFailed,
+		data,
+	)
+	if err != nil {
+		return err
+	}
+
+	_ = s.eventStore.Append(ctx, chatEvent)
+	_ = s.publisher.Publish(ctx, chatEvent)
+
+	return nil
+}
+
+// MonitorStream starts a goroutine that monitors a single stream for idle timeout.
+// The goroutine exits when the stream becomes terminal or the context is cancelled.
+func (s *TimeoutService) MonitorStream(ctx context.Context, streamID string) {
+	go func() {
+		ticker := time.NewTicker(5 * time.Second) // Check every 5 seconds
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				stream, err := s.streamRepo.GetStream(ctx, streamID)
+				if err != nil {
+					// Stream not found - stop monitoring
+					return
+				}
+
+				// Stop monitoring if terminal
+				if stream.Status().IsTerminal() {
+					return
+				}
+
+				// Check for idle timeout
+				if s.CheckIdleTimeout(stream) {
+					_ = s.HandleIdleTimeout(ctx, streamID)
+					return // Stream terminated - stop monitoring
+				}
+			}
+		}
+	}()
+}
+
+// GetTimeouts returns the timeout configuration.
+func (s *TimeoutService) GetTimeouts() *streamrelay.StreamTimeout {
+	return s.timeouts
+}
+
+// F07: Observability service
+
+// MetricsEmitter is the port for emitting metrics.
+// This interface is defined where consumed (in the application layer) but
+// implemented in the platform layer where the actual metrics backend lives.
+//
+// Responsibilities:
+// - emit counter, gauge, and histogram metrics
+// - tag metrics with relevant dimensions
+// - handle metric aggregation and export
+type MetricsEmitter interface {
+	// EmitCounter increments a counter metric.
+	EmitCounter(ctx context.Context, name string, value float64, tags map[string]string) error
+
+	// EmitGauge sets a gauge metric to a specific value.
+	EmitGauge(ctx context.Context, name string, value float64, tags map[string]string) error
+
+	// EmitHistogram records a value in a histogram distribution.
+	EmitHistogram(ctx context.Context, name string, value float64, tags map[string]string) error
+}
+
+// ObservabilityService coordinates observability for stream operations.
+//
+// Responsibilities:
+// - track domain events for metrics and logging
+// - manage stream metrics collection
+// - emit metrics at appropriate lifecycle points
+type ObservabilityService struct {
+	metricsEmitter MetricsEmitter
+}
+
+// NewObservabilityService creates a new ObservabilityService.
+func NewObservabilityService(emitter MetricsEmitter) *ObservabilityService {
+	return &ObservabilityService{
+		metricsEmitter: emitter,
+	}
+}
+
+// EmitDomainEvent emits a domain event to metrics.
+func (s *ObservabilityService) EmitDomainEvent(ctx context.Context, event *streamrelay.DomainEvent) error {
+	if s.metricsEmitter == nil {
+		return nil // No emitter configured
+	}
+
+	// Emit counter for the event type
+	tags := event.MetricTags()
+	if err := s.metricsEmitter.EmitCounter(ctx, event.MetricKey(), 1, tags); err != nil {
+		return err
+	}
+
+	// Emit duration histogram if this is a terminal event
+	if event.IsTerminal() && event.DurationMillis() > 0 {
+		durationName := "streamrelay.stream.duration"
+		if err := s.metricsEmitter.EmitHistogram(ctx, durationName, float64(event.DurationMillis()), tags); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// RecordStreamCreated records that a stream was created.
+func (s *ObservabilityService) RecordStreamCreated(ctx context.Context, streamId, turnId, subjectId string) error {
+	event := streamrelay.NewDomainEvent(
+		streamrelay.DomainEventStreamCreated,
+		streamId,
+		turnId,
+		subjectId,
+	)
+	return s.EmitDomainEvent(ctx, event)
+}
+
+// RecordStreamStarted records that a stream started processing.
+func (s *ObservabilityService) RecordStreamStarted(ctx context.Context, streamId, turnId, subjectId string) error {
+	event := streamrelay.NewDomainEvent(
+		streamrelay.DomainEventStreamStarted,
+		streamId,
+		turnId,
+		subjectId,
+	)
+	return s.EmitDomainEvent(ctx, event)
+}
+
+// RecordStreamCompleted records that a stream completed successfully.
+func (s *ObservabilityService) RecordStreamCompleted(ctx context.Context, streamId, turnId, subjectId string, duration time.Duration) error {
+	event := streamrelay.NewDomainEvent(
+		streamrelay.DomainEventStreamCompleted,
+		streamId,
+		turnId,
+		subjectId,
+	)
+	event.SetDuration(duration)
+	return s.EmitDomainEvent(ctx, event)
+}
+
+// RecordStreamFailed records that a stream failed.
+func (s *ObservabilityService) RecordStreamFailed(ctx context.Context, streamId, turnId, subjectId string, failureCode string, duration time.Duration) error {
+	event := streamrelay.NewDomainEvent(
+		streamrelay.DomainEventStreamFailed,
+		streamId,
+		turnId,
+		subjectId,
+	)
+	event.SetFailureCode(failureCode)
+	event.SetDuration(duration)
+	return s.EmitDomainEvent(ctx, event)
+}
+
+// RecordStreamCancelled records that a stream was cancelled.
+func (s *ObservabilityService) RecordStreamCancelled(ctx context.Context, streamId, turnId, subjectId string, duration time.Duration) error {
+	event := streamrelay.NewDomainEvent(
+		streamrelay.DomainEventStreamCancelled,
+		streamId,
+		turnId,
+		subjectId,
+	)
+	event.SetDuration(duration)
+	return s.EmitDomainEvent(ctx, event)
+}
+
+// RecordStreamTimedOut records that a stream timed out.
+func (s *ObservabilityService) RecordStreamTimedOut(ctx context.Context, streamId, turnId, subjectId string, timeoutType string) error {
+	event := streamrelay.NewDomainEvent(
+		streamrelay.DomainEventStreamTimedOut,
+		streamId,
+		turnId,
+		subjectId,
+	)
+	event.SetMetadata("timeout_type", timeoutType)
+	return s.EmitDomainEvent(ctx, event)
+}
+
+// RecordValidationFailure records that an event validation failed.
+func (s *ObservabilityService) RecordValidationFailure(ctx context.Context, streamId, turnId, subjectId string, reason string) error {
+	event := streamrelay.NewDomainEvent(
+		streamrelay.DomainEventValidationFailed,
+		streamId,
+		turnId,
+		subjectId,
+	)
+	event.SetMetadata("reason", reason)
+	return s.EmitDomainEvent(ctx, event)
+}
+
+// RecordActiveStreams records the current count of active streams.
+func (s *ObservabilityService) RecordActiveStreams(ctx context.Context, count int) error {
+	if s.metricsEmitter == nil {
+		return nil
+	}
+	tags := map[string]string{"state": "active"}
+	return s.metricsEmitter.EmitGauge(ctx, "streamrelay.streams.active", float64(count), tags)
 }

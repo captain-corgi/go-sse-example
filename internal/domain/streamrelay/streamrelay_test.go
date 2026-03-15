@@ -2,6 +2,7 @@ package streamrelay
 
 import (
 	"testing"
+	"time"
 )
 
 func TestChatStream_NewChatStream(t *testing.T) {
@@ -527,6 +528,238 @@ func TestChatEvent_ValidationFailure(t *testing.T) {
 
 		if event.EventType() != StreamCancelled {
 			t.Errorf("EventType = %v, want STREAM_CANCELLED", event.EventType())
+		}
+	})
+}
+
+// F06: Timeout tracking tests
+
+func TestChatStream_TimeoutTracking(t *testing.T) {
+	t.Run("new stream has no last event time", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+
+		if stream.LastEventAt() != nil {
+			t.Errorf("new stream should not have last event time set")
+		}
+	})
+
+	t.Run("RecordEvent sets last event time", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+
+		stream.RecordEvent()
+
+		if stream.LastEventAt() == nil {
+			t.Errorf("RecordEvent should set last event time")
+		}
+	})
+
+	t.Run("IsIdleTimeout returns true when idle", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+
+		// Simulate idle by not recording events
+		// A very short timeout for testing
+		idleTimeout := 1 * time.Nanosecond
+
+		// Give it a moment to ensure we're past the timeout
+		time.Sleep(2 * time.Nanosecond)
+
+		if !stream.IsIdleTimeout(idleTimeout) {
+			t.Errorf("stream should be idle after timeout")
+		}
+	})
+
+	t.Run("IsIdleTimeout returns false when recently active", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+
+		stream.RecordEvent()
+
+		idleTimeout := 1 * time.Hour
+
+		if stream.IsIdleTimeout(idleTimeout) {
+			t.Errorf("recently active stream should not be idle")
+		}
+	})
+
+	t.Run("terminal streams are not subject to idle timeout", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+		stream.MarkCompleted()
+
+		idleTimeout := 1 * time.Nanosecond
+		time.Sleep(2 * time.Nanosecond)
+
+		if stream.IsIdleTimeout(idleTimeout) {
+			t.Errorf("terminal stream should not be subject to idle timeout")
+		}
+	})
+
+	t.Run("TimeUntilIdleTimeout returns positive time for active stream", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+		stream.RecordEvent()
+
+		idleTimeout := 1 * time.Hour
+		until := stream.TimeUntilIdleTimeout(idleTimeout)
+
+		if until <= 0 {
+			t.Errorf("active stream should have positive time until timeout")
+		}
+	})
+
+	t.Run("TimeUntilIdleTimeout returns zero for terminal stream", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+		stream.MarkCompleted()
+
+		idleTimeout := 1 * time.Hour
+		until := stream.TimeUntilIdleTimeout(idleTimeout)
+
+		if until != 0 {
+			t.Errorf("terminal stream should return zero for time until timeout, got %v", until)
+		}
+	})
+}
+
+// F06: Cancellation idempotency tests
+
+func TestChatStream_CancellationIdempotency(t *testing.T) {
+	t.Run("CanCancel returns true for active stream", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+		stream.MarkStarted()
+
+		if !stream.CanCancel() {
+			t.Errorf("active stream should be cancellable")
+		}
+	})
+
+	t.Run("CanCancel returns false for terminal stream", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+		stream.MarkCompleted()
+
+		if stream.CanCancel() {
+			t.Errorf("terminal stream should not be cancellable")
+		}
+	})
+
+	t.Run("TryCancel cancels active stream and returns true", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+		stream.MarkStarted()
+
+		if !stream.TryCancel() {
+			t.Errorf("TryCancel should return true for active stream")
+		}
+
+		if stream.Status() != StreamStatusCancelled {
+			t.Errorf("stream should be cancelled")
+		}
+	})
+
+	t.Run("TryCancel is idempotent - second call returns false", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+		stream.MarkStarted()
+
+		// First cancel
+		if !stream.TryCancel() {
+			t.Errorf("first TryCancel should return true")
+		}
+
+		// Second cancel - should be idempotent
+		if stream.TryCancel() {
+			t.Errorf("second TryCancel should return false (already cancelled)")
+		}
+
+		if stream.Status() != StreamStatusCancelled {
+			t.Errorf("stream should remain cancelled")
+		}
+	})
+
+	t.Run("TryCancel on completed stream returns false", func(t *testing.T) {
+		stream := mustNewStream("stream-123", "turn-123", "user-456")
+		stream.MarkCompleted()
+
+		if stream.TryCancel() {
+			t.Errorf("TryCancel should return false for completed stream")
+		}
+
+		if stream.Status() != StreamStatusCompleted {
+			t.Errorf("stream should remain completed")
+		}
+	})
+}
+
+// F06: StreamTimeout tests
+
+func TestStreamTimeout(t *testing.T) {
+	t.Run("DefaultStreamTimeout returns valid configuration", func(t *testing.T) {
+		timeout := DefaultStreamTimeout()
+
+		if timeout.ConnectTimeout() != 30*time.Second {
+			t.Errorf("ConnectTimeout = %v, want 30s", timeout.ConnectTimeout())
+		}
+
+		if timeout.IdleTimeout() != 60*time.Second {
+			t.Errorf("IdleTimeout = %v, want 60s", timeout.IdleTimeout())
+		}
+	})
+
+	t.Run("NewStreamTimeout with valid values", func(t *testing.T) {
+		timeout, err := NewStreamTimeout(10*time.Second, 30*time.Second)
+		if err != nil {
+			t.Fatalf("NewStreamTimeout() failed: %v", err)
+		}
+
+		if timeout.ConnectTimeout() != 10*time.Second {
+			t.Errorf("ConnectTimeout = %v, want 10s", timeout.ConnectTimeout())
+		}
+
+		if timeout.IdleTimeout() != 30*time.Second {
+			t.Errorf("IdleTimeout = %v, want 30s", timeout.IdleTimeout())
+		}
+	})
+
+	t.Run("NewStreamTimeout rejects zero connect timeout", func(t *testing.T) {
+		_, err := NewStreamTimeout(0, 30*time.Second)
+		if err != ErrInvalidTimeout {
+			t.Errorf("error = %v, want %v", err, ErrInvalidTimeout)
+		}
+	})
+
+	t.Run("NewStreamTimeout rejects zero idle timeout", func(t *testing.T) {
+		_, err := NewStreamTimeout(10*time.Second, 0)
+		if err != ErrInvalidTimeout {
+			t.Errorf("error = %v, want %v", err, ErrInvalidTimeout)
+		}
+	})
+
+	t.Run("NewStreamTimeout rejects idle < connect", func(t *testing.T) {
+		_, err := NewStreamTimeout(30*time.Second, 10*time.Second)
+		if err != ErrInvalidTimeout {
+			t.Errorf("error = %v, want %v", err, ErrInvalidTimeout)
+		}
+	})
+}
+
+// F06: CancellationResult tests
+
+func TestCancellationResult(t *testing.T) {
+	t.Run("successful cancellation", func(t *testing.T) {
+		result := NewCancellationResult(true, "Cancelled by user")
+
+		if !result.WasCancelled() {
+			t.Errorf("WasCancelled should be true")
+		}
+
+		if result.Reason() != "Cancelled by user" {
+			t.Errorf("Reason = %v, want 'Cancelled by user'", result.Reason())
+		}
+	})
+
+	t.Run("unsuccessful cancellation", func(t *testing.T) {
+		result := NewCancellationResult(false, "Stream already terminal")
+
+		if result.WasCancelled() {
+			t.Errorf("WasCancelled should be false")
+		}
+
+		if result.Reason() != "Stream already terminal" {
+			t.Errorf("Reason = %v, want 'Stream already terminal'", result.Reason())
 		}
 	})
 }

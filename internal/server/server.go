@@ -19,15 +19,18 @@ import (
 	gqlgen "github.com/anthropics/go-sse-example/internal/generated/gql"
 	"github.com/anthropics/go-sse-example/internal/platform/config"
 	"github.com/anthropics/go-sse-example/internal/platform/health"
+	"github.com/anthropics/go-sse-example/internal/platform/metrics"
 	"github.com/anthropics/go-sse-example/internal/platform/middleware"
 )
 
 // Dependencies holds the required dependencies for the server.
 type Dependencies struct {
-	SessionResolver *graphql.SessionResolver
-	TurnResolver    *graphql.TurnResolver
-	StreamResolver  *graphql.StreamResolver
-	ShutdownCoordinator *appstreamrelay.ShutdownCoordinator
+	SessionResolver      *graphql.SessionResolver
+	TurnResolver         *graphql.TurnResolver
+	StreamResolver       *graphql.StreamResolver
+	ShutdownCoordinator  *appstreamrelay.ShutdownCoordinator
+	MetricsEmitter       interface{} // F07: Can be *metrics.MetricsEmitter or nil
+	DependencyChecker    health.DependencyChecker // F07: Optional readiness checker
 }
 
 // Server wraps the HTTP server with graceful shutdown support.
@@ -74,12 +77,15 @@ func NewServer(cfg config.Config, deps Dependencies) *Server {
 	// Health endpoints
 	mux.Handle("/health/live", health.NewLivenessHandler())
 
-	// Readiness endpoint - for now always ready
-	// TODO: Add dependency checkers for Postgres and Redis
-	mux.Handle("/health/ready", health.NewReadinessHandler(nil))
+	// Readiness endpoint - use dependency checker if provided
+	mux.Handle("/health/ready", health.NewReadinessHandler(deps.DependencyChecker))
 
-	// Metrics endpoint
-	mux.Handle("/metrics", health.NewMetricsHandler())
+	// Metrics endpoint - use MetricsEmitter if provided, otherwise use placeholder
+	if emitter, ok := deps.MetricsEmitter.(*metrics.MetricsEmitter); ok && emitter != nil {
+		mux.Handle("/metrics", emitter.PrometheusHandler())
+	} else {
+		mux.Handle("/metrics", health.NewMetricsHandler())
+	}
 
 	// GraphQL endpoint
 	mux.Handle("/graphql", graphQLHandler)

@@ -49,6 +49,9 @@ var (
 
 	// ErrStreamAlreadyClaimed is returned when a stream is already owned by another worker.
 	ErrStreamAlreadyClaimed = errors.New("stream already claimed")
+
+	// ErrInvalidTimeout is returned when a timeout configuration is invalid.
+	ErrInvalidTimeout = errors.New("invalid timeout")
 )
 
 // StreamErrorCode represents a stable, display-safe error code for stream failures.

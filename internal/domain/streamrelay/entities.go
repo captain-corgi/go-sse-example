@@ -21,6 +21,7 @@ type ChatStream struct {
 	startedAt             time.Time
 	endedAt               *time.Time
 	terminalFailureReason string
+	lastEventAt           *time.Time // F06: Track last event time for idle timeout detection
 }
 
 // NewChatStream creates a new ChatStream with validation.
@@ -197,4 +198,72 @@ func (s *ChatStream) TransitionStatus(newStatus StreamStatus) error {
 	}
 
 	return nil
+}
+
+// F06: Timeout tracking methods
+
+// LastEventAt returns the timestamp of the last event, if set.
+func (s *ChatStream) LastEventAt() *time.Time {
+	return s.lastEventAt
+}
+
+// RecordEvent updates the last event timestamp to the current time.
+// This should be called whenever an event is processed for the stream.
+func (s *ChatStream) RecordEvent() {
+	now := time.Now()
+	s.lastEventAt = &now
+}
+
+// IsIdleTimeout returns true if the stream has been idle longer than the given duration.
+// A stream is idle if no events have been recorded since lastEventAt.
+// Returns false if the stream is terminal or if lastEventAt is not set.
+func (s *ChatStream) IsIdleTimeout(idleTimeout time.Duration) bool {
+	// Terminal streams are not subject to idle timeout
+	if s.status.IsTerminal() {
+		return false
+	}
+
+	// No events recorded yet - check against startedAt
+	if s.lastEventAt == nil {
+		return time.Since(s.startedAt) > idleTimeout
+	}
+
+	return time.Since(*s.lastEventAt) > idleTimeout
+}
+
+// TimeUntilIdleTimeout returns the duration until the stream will idle timeout.
+// Returns a negative duration if already timed out, zero if not applicable.
+func (s *ChatStream) TimeUntilIdleTimeout(idleTimeout time.Duration) time.Duration {
+	// Terminal streams are not subject to idle timeout
+	if s.status.IsTerminal() {
+		return 0
+	}
+
+	var lastActivity time.Time
+	if s.lastEventAt != nil {
+		lastActivity = *s.lastEventAt
+	} else {
+		lastActivity = s.startedAt
+	}
+
+	elapsed := time.Since(lastActivity)
+	return idleTimeout - elapsed
+}
+
+// F06: Cancellation idempotency
+
+// CanCancel returns true if the stream can be cancelled.
+// A stream can be cancelled if it is not already in a terminal state.
+func (s *ChatStream) CanCancel() bool {
+	return !s.status.IsTerminal()
+}
+
+// TryCancel attempts to cancel the stream.
+// Returns true if the stream was cancelled (first call), false if already terminal.
+func (s *ChatStream) TryCancel() bool {
+	if !s.CanCancel() {
+		return false
+	}
+	s.MarkCancelled()
+	return true
 }

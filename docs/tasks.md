@@ -11,8 +11,8 @@ Last updated: 2026-03-15
 | F03 | Turn Submission & Idempotency | **Done** | Passed |
 | F04 | AI Gateway & Event Normalization | **Done** | Passed |
 | F05 | Chat Streaming & Replay | **Done** | Passed (warnings) |
-| F06 | Cancellation, Timeouts & Failures | Not started | — |
-| F07 | Operations & Observability | Not started | — |
+| F06 | Cancellation, Timeouts & Failures | **Done** | Passed |
+| F07 | Operations & Observability | **Done** | Passed |
 
 ## Verification
 
@@ -141,8 +141,76 @@ go test -race ./...   — 16/16 packages pass
 
 ---
 
+## F06: Cancellation, Timeouts & Failures
+
+### Domain Layer (impl-alpha)
+
+| File | Change | Description |
+|------|--------|-------------|
+| `internal/domain/streamrelay/entities.go` | Modified | Added `lastEventAt` field, `RecordEvent()`, `IsIdleTimeout()`, `TimeUntilIdleTimeout()`, `CanCancel()`, `TryCancel()` methods |
+| `internal/domain/streamrelay/value_objects.go` | Modified | Added `StreamTimeout` configuration VO, `CancellationResult` VO |
+| `internal/domain/streamrelay/errors.go` | Modified | Added `ErrInvalidTimeout` |
+| `internal/domain/streamrelay/streamrelay_test.go` | Modified | Added tests for timeout tracking, cancellation idempotency, StreamTimeout validation |
+
+### Application Layer (impl-alpha)
+
+| File | Change | Description |
+|------|--------|-------------|
+| `internal/application/streamrelay/usecases.go` | Modified | Idempotent `CancelStream()`, `TimeoutService` for idle timeout monitoring, `OnEvent()` records timestamps |
+| `internal/application/streamrelay/streamrelay_test.go` | Modified | Added tests for TimeoutService and idempotent cancellation |
+
+### Adapters Layer (impl-bravo)
+
+| File | Change | Description |
+|------|--------|-------------|
+| `internal/adapters/graphql/stream_resolver.go` | Modified | Updated `CancelStream` to return idempotent no-op for terminal streams |
+| `internal/adapters/graphql/stream_resolver_test.go` | Modified | Updated test for idempotent cancel behavior |
+
+### Reviews
+
+| Reviewer | Result | Notes |
+|----------|--------|-------|
+| arch-reviewer | **PASS** | No violations |
+| domain-reviewer | **PASS** | No violations |
+
+---
+
+## F07: Operations & Observability
+
+### Domain Layer (impl-alpha)
+
+| File | Change | Description |
+|------|--------|-------------|
+| `internal/domain/streamrelay/events.go` | Created | `DomainEvent` VO, `DomainEventType` (7 types), `StreamMetrics` for telemetry |
+| `internal/domain/streamrelay/events_test.go` | Created | Tests for DomainEvent creation, predicates, metric key/tags, StreamMetrics lifecycle |
+
+### Application Layer (impl-alpha)
+
+| File | Change | Description |
+|------|--------|-------------|
+| `internal/application/streamrelay/usecases.go` | Modified | Added `MetricsEmitter` port, `ObservabilityService` with typed event methods |
+| `internal/application/streamrelay/streamrelay_test.go` | Modified | Added mock MetricsEmitter and ObservabilityService tests |
+
+### Adapters + Platform Layer (impl-bravo)
+
+| File | Change | Description |
+|------|--------|-------------|
+| `internal/platform/metrics/metrics.go` | Created | Prometheus-compatible MetricsEmitter (counter, gauge, histogram) |
+| `internal/platform/metrics/metrics_test.go` | Created | Tests for all metric types and Prometheus format output |
+| `internal/server/server.go` | Modified | Added MetricsEmitter and DependencyChecker to Dependencies, metrics endpoint wiring |
+
+### Reviews
+
+| Reviewer | Result | Notes |
+|----------|--------|-------|
+| arch-reviewer | **PASS** | No violations |
+| domain-reviewer | **PASS** | No violations |
+
+---
+
 ## Known Warnings (Non-blocking)
 
 1. **F05 naming**: TDD state diagram uses "Streaming", implementation uses "Active" (`StreamStatusActive`). Established in F03, idiomatic Go. No functional impact.
 2. **Redis adapters build-tagged**: `redis_event_store.go` and `redis_publisher.go` use `//go:build ignore_redis` to avoid requiring `go-redis` dependency at build time. Remove tags and run `go get github.com/redis/go-redis/v9` to enable.
 3. **gqlgen regeneration**: `StreamResolver` is wired manually; gqlgen code generation may need updating for full subscription support.
+4. **F07 dependency checkers**: Health readiness endpoint dependency checkers for Postgres/Redis are stubbed — require real infrastructure connections to enable.
