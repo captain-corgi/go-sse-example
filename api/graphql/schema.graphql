@@ -1,0 +1,312 @@
+# GraphQL schema for the AI Chat BFF
+#
+# This schema defines the GraphQL contract between the frontend and backend.
+# All queries, mutations, and subscriptions are exposed through this schema.
+
+# ============================================================================
+# Scalars
+# ============================================================================
+
+scalar DateTime
+scalar JSON
+
+# ============================================================================
+# Auth Types
+# ============================================================================
+
+"""
+Represents the authenticated user's identity and roles.
+"""
+type Me {
+  """
+  The unique identifier for the authenticated subject.
+  """
+  subjectId: ID!
+
+  """
+  The display name for the subject.
+  """
+  displayName: String!
+
+  """
+  The roles assigned to this subject.
+  """
+  roles: [String!]!
+}
+
+# ============================================================================
+# Session Types
+# ============================================================================
+
+"""
+A chat session represents a conversation between a user and the AI.
+"""
+type ChatSession {
+  """
+  The unique identifier for the session.
+  """
+  sessionId: ID!
+
+  """
+  The title of the session.
+  """
+  title: String!
+
+  """
+  The status of the session (active, archived, deleted).
+  """
+  status: String!
+
+  """
+  When the session was created.
+  """
+  createdAt: DateTime!
+
+  """
+  When the session was last updated.
+  """
+  updatedAt: DateTime!
+
+  """
+  The number of turns in this session.
+  """
+  turnCount: Int!
+
+  """
+  The timestamp of the last turn in this session, if any.
+  """
+  lastTurnAt: DateTime
+}
+
+"""
+A summary view of a chat turn.
+"""
+type ChatTurn {
+  """
+  The unique identifier for the turn.
+  """
+  turnId: ID!
+
+  """
+  The user's message content.
+  """
+  userMessage: String!
+
+  """
+  The status of the turn (pending, in_progress, completed, failed, cancelled).
+  """
+  status: String!
+
+  """
+  When the turn was created.
+  """
+  createdAt: DateTime!
+
+  """
+  When the turn completed, if it has completed.
+  """
+  completedAt: DateTime
+
+  """
+  The stream ID associated with this turn, if any.
+  """
+  streamId: String
+
+  """
+  The terminal outcome of the turn (completed, failed, cancelled), if terminal.
+  """
+  terminalOutcome: String
+}
+
+"""
+A detailed view of a chat session including its turns.
+"""
+type ChatSessionDetail {
+  """
+  The unique identifier for the session.
+  """
+  sessionId: ID!
+
+  """
+  The title of the session.
+  """
+  title: String!
+
+  """
+  The status of the session.
+  """
+  status: String!
+
+  """
+  When the session was created.
+  """
+  createdAt: DateTime!
+
+  """
+  When the session was last updated.
+  """
+  updatedAt: DateTime!
+
+  """
+  The number of turns in this session.
+  """
+  turnCount: Int!
+
+  """
+  The turns in this session.
+  """
+  turns: [ChatTurn!]!
+}
+
+"""
+Input for creating a new chat session.
+"""
+input CreateChatSessionInput {
+  """
+  The title for the new session. If empty, a default title will be generated.
+  """
+  title: String
+}
+
+"""
+Response for creating a chat session.
+"""
+type CreateChatSessionPayload {
+  """
+  The created session.
+  """
+  session: ChatSessionDetail!
+
+  """
+  The cursor for pagination (for use in subsequent queries).
+  """
+  cursor: String!
+}
+
+# ============================================================================
+# Turn Submission Types
+# ============================================================================
+
+"""
+Input for submitting a chat message.
+"""
+input SubmitChatMessageInput {
+  """
+  The ID of the session to submit the message to.
+  """
+  sessionId: ID!
+
+  """
+  A unique identifier for this request from the client.
+  Used for idempotency - retrying with the same clientRequestId will return the original turn and stream IDs.
+  """
+  clientRequestId: ID!
+
+  """
+  The user's message content.
+  """
+  userMessage: String!
+}
+
+"""
+Response for submitting a chat message.
+"""
+type SubmitChatMessagePayload {
+  """
+  The ID of the created turn.
+  """
+  turnId: ID!
+
+  """
+  The ID of the stream for this turn.
+  Use this to subscribe to chatStream for real-time updates.
+  """
+  streamId: ID!
+
+  """
+  The initial status of the stream (pending, active, completed, failed, cancelled).
+  """
+  streamStatus: String!
+}
+
+# ============================================================================
+# Query Root
+# ============================================================================
+
+type Query {
+  """
+  Returns information about the currently authenticated user.
+  Requires authentication.
+  """
+  me: Me!
+
+  """
+  Returns a paginated list of chat sessions for the authenticated user.
+  Requires authentication.
+
+  @param after: Cursor for pagination (sessionId to start after).
+  @param limit: Maximum number of sessions to return (default: 50, max: 100).
+  """
+  chatSessions(
+    """
+    Cursor for pagination (sessionId to start after).
+    """
+    after: String
+
+    """
+    Maximum number of sessions to return (default: 50, max: 100).
+    """
+    limit: Int = 50
+  ): [ChatSession!]!
+
+  """
+  Returns a single chat session with its turns by ID.
+  Requires authentication. The user must own the session.
+  """
+  chatSession(
+    """
+    The ID of the session to retrieve.
+    """
+    sessionId: ID!
+  ): ChatSessionDetail
+}
+
+# ============================================================================
+# Mutation Root
+# ============================================================================
+
+type Mutation {
+  """
+  Creates a new chat session for the authenticated user.
+  Requires authentication.
+  """
+  createChatSession(
+    """
+    Input for creating the session.
+    """
+    input: CreateChatSessionInput!
+  ): CreateChatSessionPayload!
+
+  """
+  Submits a chat message to a session.
+  Requires authentication. The user must own the session.
+  Returns the turn ID and stream ID for subscribing to real-time updates.
+  """
+  submitChatMessage(
+    """
+    Input for submitting the message.
+    """
+    input: SubmitChatMessageInput!
+  ): SubmitChatMessagePayload!
+}
+
+# ============================================================================
+# Subscription Root (placeholder for future features)
+# ============================================================================
+
+type Subscription {
+  """
+  Placeholder for future subscriptions.
+  """
+  _empty: String
+}
