@@ -1,9 +1,8 @@
 ---
 name: scaffold-layer
 description:
-  Scaffolds a new package within the clean architecture layers following
-  dependency rules. Creates the package with correct structure, interface definitions,
-  and test file stubs based on the DDD model.
+  Use when creating a new package directory under internal/{layer}/ for the first
+  time. Do NOT use for adding files to existing packages.
 ---
 
 # Scaffold Architecture Layer
@@ -61,40 +60,87 @@ internal/{layer}/{package}/
 
 ### 2. Generate package files
 
-For each component:
+For each component, use the appropriate template:
 
-- **Entity** → struct with fields, constructor, validation methods
-- **Value Object** → immutable struct, validation on construction
-- **Interface/Port** → interface definition with documentation
-- **Domain Service** → interface + stub implementation
-- **Repository** → interface in domain, implementation stub in adapters
+**Entity:**
+```go
+type {Name} struct {
+    ID   string
+    // fields from ddd.md
+}
+
+func New{Name}(/* params */) (*{Name}, error) {
+    // validate invariants
+    return &{Name}{}, nil
+}
+```
+
+**Value Object:**
+```go
+type {Name} struct {
+    // immutable fields
+}
+
+func New{Name}(/* params */) ({Name}, error) {
+    // validate on construction
+    return {Name}{}, nil
+}
+
+func (v {Name}) IsZero() bool { ... }
+```
+
+**Interface/Port:**
+```go
+// {Name} is defined where consumed, not where implemented.
+type {Name} interface {
+    Method(ctx context.Context, ...) (..., error)
+}
+```
+
+**Domain Service:**
+```go
+type {Name}Service interface {
+    DoSomething(ctx context.Context, ...) error
+}
+```
 
 ### 3. Generate test file
 
-- Table-driven test skeleton with `func Test{Component}(t *testing.T)`
-- Empty test cases as placeholders following the pattern:
-  ```go
-  tests := []struct {
-      name    string
-      setup   func()
-      want    expected
-      wantErr bool
-  }{
-      // TODO: add test cases from TDD
-  }
-  ```
+- Read the feature TDD (`docs/tdds/{NN-name}.md`) and test plan (`docs/tests/{NN-name}.md`) before writing tests
+- Pre-fill test case names from the TDD's acceptance criteria and domain invariants
+- Use table-driven test skeleton:
+
+```go
+func Test{Name}(t *testing.T) {
+    tests := []struct {
+        name    string
+        setup   func()
+        want    expected
+        wantErr bool
+    }{
+        {"validation: {rule from TDD}", ...},
+        {"happy path: {scenario from TDD}", ...},
+        {"invariant: {invariant from ddd.md}", ...},
+    }
+    for _, tt := range tests {
+        t.Run(tt.name, func(t *testing.T) { ... })
+    }
+}
+```
 
 ### 4. Verify
 
 - `go vet ./internal/{layer}/{package}/...`
 - `go build ./internal/{layer}/{package}/...`
-- Confirm no forbidden imports in domain layer (grep for non-stdlib imports)
+- Confirm no forbidden imports in domain layer: `grep -rn 'github\.com' internal/domain/{package}/`
 
-## Domain Model Reference (from DDD)
+## Domain Model Reference
 
-| Context        | Key Entities          | Key Value Objects        | Key Ports                             |
-| -------------- | --------------------- | ------------------------ | ------------------------------------- |
-| IdentityAccess | —                     | SubjectRef               | TokenVerifier, Authorizer             |
-| Conversation   | ChatSession, ChatTurn | UserMessage              | ChatRepository, IdempotencyRepository |
-| StreamRelay    | ChatStream            | ChatEvent, FailureReason | StreamEventStore, StreamPublisher     |
-| AIGateway      | —                     | —                        | AIStreamClient                        |
+See `docs/ddd.md` for the canonical domain model including entities, value objects, and ports per bounded context.
+
+## Common Mistakes
+
+- Scaffolding a package that already exists — check first with `ls internal/{layer}/`
+- Creating interface implementations in domain layer — interfaces are ports, implementations go in adapters
+- Leaving `// TODO` placeholders in test cases — read the TDD and pre-fill from acceptance criteria
+- Adding external imports to domain layer packages

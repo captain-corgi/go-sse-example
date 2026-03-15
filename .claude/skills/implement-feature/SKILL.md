@@ -1,12 +1,16 @@
 ---
 name: implement-feature
 description:
-  Implements a feature following the project's TDD thin vertical slice approach.
-  Reads the feature TDD and test plan, writes tests first (RED), then implementation (GREEN),
-  then refactors. References docs/tdds/ and docs/tests/ for the specified feature ID.
+  Use when implementing a single feature (F01-F07) end-to-end with TDD. For
+  multi-feature parallel execution, use /implement-team.
 ---
 
 # Implement Feature (TDD)
+
+## Skill Dependencies
+
+- `/scaffold-layer`: invoke before implementing a new bounded context package
+- `/review-architecture`: invoke after completing each vertical slice
 
 ## Arguments
 
@@ -16,11 +20,21 @@ description:
 
 Always read these before starting implementation:
 
-1. `docs/tdds/$FEATURE_ID.md` — Technical design with vertical slice order
-2. `docs/tests/$FEATURE_ID.md` — Test plan with acceptance criteria
+1. `docs/tdds/{NN-name}.md` — Technical design with vertical slice order
+2. `docs/tests/{NN-name}.md` — Test plan with acceptance criteria
 3. `docs/ddd.md` — Domain model for entity/VO/invariant references
 4. `docs/prd.md` — Product requirements for acceptance criteria cross-check
 5. `CLAUDE.md` — Project conventions and architecture rules
+
+### Deriving doc paths from feature ID
+
+The `{NN-name}` prefix is NOT the feature ID. To find the correct filenames:
+
+1. Extract the numeric suffix from the feature ID (F01 → "01", F07 → "07")
+2. Read `docs/backlogs/index.md` and match the numeric prefix to the feature row
+3. Use the filename from the "File" column (e.g., `01-identity-access` for F01)
+
+Example: F03 → prefix "03" → `docs/tdds/03-turn-submission-idempotency.md`
 
 ## Process
 
@@ -66,14 +80,9 @@ Always read these before starting implementation:
 - Verify test coverage targets (80% for domain/application)
 - Summarize what was implemented and any deviations from the TDD
 
-## Conventions (from CLAUDE.md)
+## Conventions
 
-- Table-driven tests for domain rules and adapters
-- Fuzz tests for SSE parser
-- Interfaces defined where consumed
-- Accept interfaces, return structs
-- 80% coverage target for domain/application layers
-- Race detector required for streaming packages
+Follow all conventions from CLAUDE.md without exception.
 
 ## Exit Criteria
 
@@ -82,3 +91,11 @@ Always read these before starting implementation:
 - `go vet ./...` reports no issues
 - Acceptance criteria from TDD are satisfied
 - No architecture dependency violations
+
+## Common Mistakes
+
+- Writing implementation code before tests (violates TDD RED-first discipline)
+- Skipping the REFACTOR phase — even if tests pass, duplication accumulates
+- Not running `go test -race` — race conditions in streaming code are silent failures
+- Implementing adapter code (repository impls, resolvers) in the domain layer
+- Modifying `testdata/` fixtures — existing fixtures are deterministic test contracts

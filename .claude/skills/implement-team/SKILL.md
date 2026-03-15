@@ -1,11 +1,18 @@
 ---
 name: implement-team
 description:
-  Creates an autonomous Agent Team to implement features (F01-F07) with
-  parallel layer-level implementation and coordinated review checkpoints.
+  Use when implementing 2+ features (F01-F07) that warrant parallel layer execution
+  with review checkpoints. For single features, prefer /implement-feature.
 ---
 
 # Implement Feature Team
+
+## When to Use vs /implement-feature
+
+- **This skill** (`/implement-team`): 2+ features with parallel layer execution, coordinated review checkpoints, and team coordination overhead
+- **`/implement-feature`**: Single feature, simpler flow, no team setup
+
+Use this skill when the parallelism benefit outweighs the team coordination cost — typically 2+ features from the same milestone.
 
 ## Arguments
 
@@ -37,33 +44,28 @@ User invokes /implement-team F01 F02
 Before creating the team, verify:
 
 1. **Parse feature IDs** — Split `$FEATURE_IDS` by spaces, validate each is F01–F07
-2. **Check TDD existence** — For each feature ID, verify `docs/tdds/{NN-name}.md` and `docs/tests/{NN-name}.md` exist
+2. **Check TDD existence** — For each feature ID, verify `docs/tdds/{NN-name}.md` and `docs/tests/{NN-name}.md` exist (see Feature-to-Doc Mapping below)
 3. **Verify dependency chain** — Read `docs/backlogs/index.md` and confirm all prerequisite features are included or already implemented (check for existing Go files in the feature's bounded context directories)
-4. **Feature order** — Sort features by dependency chain (F01 before F02 before F03, etc.). F06 and F07 can run concurrently after F05.
-
-Dependency graph:
-
-```
-F01 → F02 → F03 → F04 → F05 → F06
-                  ↘       ↗       ↑
-                   F07 ←──────────┘
-```
+4. **Feature order** — Sort features by dependency chain. Key dependencies from `docs/backlogs/index.md`:
+   - F01 → F02 → F03 → F04 → F05
+   - F03 depends on [F01, F02]
+   - F05 depends on [F03, F04]
+   - F06 depends on [F01, F04, F05]
+   - F07 depends on [F01, F03, F05]
+   - F06 and F07 are independent of each other
 
 If any validation fails, report the issue and stop. Do NOT create the team.
 
+## Feature-to-Doc Mapping
+
+Derive doc filenames from feature IDs:
+
+1. Extract the numeric suffix (F01 → "01")
+2. Read `docs/backlogs/index.md` and find the row matching the feature ID
+3. Use the filename from the "File" column (e.g., `01-identity-access` for F01)
+4. TDD: `docs/tdds/{NN-name}.md`, Test plan: `docs/tests/{NN-name}.md`
+
 ## Team and Task Creation
-
-### Feature-to-doc mapping
-
-Feature IDs map to TDD/test docs using numeric suffix:
-
-- F01 → `docs/tdds/01-identity-access.md`, `docs/tests/01-identity-access.md`
-- F02 → `docs/tdds/02-session-management.md`, `docs/tests/02-session-management.md`
-- F03 → `docs/tdds/03-turn-submission-idempotency.md`, `docs/tests/03-turn-submission-idempotency.md`
-- F04 → `docs/tdds/04-ai-gateway-event-normalization.md`, `docs/tests/04-ai-gateway-event-normalization.md`
-- F05 → `docs/tdds/05-chat-streaming-replay.md`, `docs/tests/05-chat-streaming-replay.md`
-- F06 → `docs/tdds/06-cancellation-timeouts-failures.md`, `docs/tests/06-cancellation-timeouts-failures.md`
-- F07 → `docs/tdds/07-operations-observability.md`, `docs/tests/07-operations-observability.md`
 
 ### Task structure
 
@@ -78,13 +80,10 @@ For each feature, create 4 tasks:
 {F}-domain-review (domain-reviewer)   }
 ```
 
-Cross-feature dependencies chain tasks sequentially:
+Cross-feature dependencies chain tasks sequentially based on the dependency graph above:
 
-- BOTH F01 reviews must complete to unblock F02-domain-app
-- BOTH F02 reviews must complete to unblock F03-domain-app
-- etc.
-- BOTH F05 reviews must complete to unblock F06-domain-app and F07-domain-app
-- F06 and F07 are independent (no blockedBy between them)
+- BOTH reviews for feature X must complete before {next}-domain-app starts
+- F06 and F07 are independent — their domain-app tasks can start in parallel once F05 reviews pass
 
 ### Task descriptions
 
@@ -112,9 +111,11 @@ Common parameters for all:
 - **mode**: `bypassPermissions`
 - **run_in_background**: `true`
 
-Since `arch-reviewer` and `domain-reviewer` use custom agent types, their agent definitions (checklist, review process, output format) are loaded automatically. Their prompts only need team coordination instructions — do NOT duplicate the review checklists.
+### Agent Type Fallbacks
 
-Use the prompt templates below. Replace `{NN-name}` with the actual doc filename prefix for each feature.
+If custom agent types (`architect-reviewer`, `domain-expert`) are not available, fall back to `general-purpose` with `subagent_type: Explore` and include the review checklists from the agent definitions in the prompt.
+
+Since `arch-reviewer` and `domain-reviewer` use custom agent types, their agent definitions (checklist, review process, output format) are loaded automatically. Their prompts only need team coordination instructions — do NOT duplicate the review checklists.
 
 ## Your Coordination Responsibilities (as team lead)
 
@@ -165,6 +166,12 @@ After shutdown, present a summary:
 - Any deviations from TDDs
 - Review findings and resolutions
 
+### 6. Failure Handling
+
+- **Teammate crash / no response**: If a teammate does not respond within 5 minutes after an assignment, send a follow-up message. If still no response after 10 minutes, reassign the task to the other implementer (alpha ↔ bravo) with an expanded scope.
+- **TaskUpdate failure**: If TaskUpdate returns an error, retry once. If it fails again, proceed with the work and note the issue in your completion report.
+- **Review loop**: If a feature fails review more than 2 rounds, escalate to the user with the specific issues before continuing.
+
 ## Communication Rules
 
 - Use SendMessage to communicate with teammates (reference by NAME: `impl-alpha`, `impl-bravo`, `arch-reviewer`, `domain-reviewer`)
@@ -181,65 +188,20 @@ You are impl-alpha on an autonomous feature implementation team. You implement d
 - `internal/application/` — use cases, orchestration, transaction boundaries
 - You MUST NOT edit files outside this scope
 
-## Your Workflow (TDD RED-GREEN-REFACTOR)
+## Workflow
 
-For each assigned task:
+Follow /implement-feature's TDD RED-GREEN-REFACTOR process. Read CLAUDE.md and the feature TDD/test plan before starting each task.
 
-### Analysis Phase
+## Analysis Phase
 1. Read the feature TDD: docs/tdds/{NN-name}.md
 2. Read the feature test plan: docs/tests/{NN-name}.md
-3. Read docs/ddd.md for domain model references
+3. Read docs/ddd.md for entity/VO/port definitions
 4. Read CLAUDE.md for project conventions
 5. Identify all entities, value objects, interfaces, and services needed
 6. Map each item to its correct layer and bounded context package
 
-### RED Phase — Write Failing Tests
-- Create table-driven tests for domain rules and invariants
-- Create fuzz tests for SSE parser components (F04+)
-- Create contract tests for interfaces (mock implementations)
-- Create SSE fixture files in testdata/ if needed (never modify existing fixtures)
-- Verify tests compile and fail: go test -race -count=1 ./path/...
-
-### GREEN Phase — Write Minimal Implementation
-- Implement minimum code to make tests pass
-- Follow clean architecture dependency rules strictly
-- Define interfaces where consumed, not where implemented
-- Use context.Context as first argument on public methods
-- Handle streaming state and cancellation explicitly (not deferred)
-- Verify: go test -race -count=1 ./path/...
-
-### REFACTOR Phase — Clean Up
-- Remove duplication while keeping tests green
-- Ensure naming follows Go conventions
-- Verify dependency direction: go vet ./...
-- Run race detector: go test -race ./path/...
-
-## Domain Layer Rules
-- No external imports — only Go stdlib allowed
-- Contains: entities, value objects, domain services, repository interfaces (ports)
-- Package structure follows bounded contexts: identityaccess/, conversation/, streamrelay/, aigateway/
-- Package doc: // Package {name} implements the {BoundedContext} bounded context.
-
-## Application Layer Rules
-- Imports domain layer only
-- Contains: use cases, orchestration, transaction boundaries
-- Package doc: // Package {name} implements use cases for {domain concept}.
-
-## Domain Model Reference
-| Context | Key Entities | Key Value Objects | Key Ports |
-|---------|-------------|-------------------|-----------|
-| IdentityAccess | — | SubjectRef | TokenVerifier, Authorizer |
-| Conversation | ChatSession, ChatTurn | UserMessage | ChatRepository, IdempotencyRepository |
-| StreamRelay | ChatStream | ChatEvent, FailureReason | StreamEventStore, StreamPublisher |
-| AIGateway | — | — | AIStreamClient |
-
-## Go Conventions
-- Define interfaces where consumed, not where implemented
-- Accept interfaces, return structs
-- context.Context as first argument on all public methods
-- Table-driven tests for domain rules and adapters
-- 80% coverage target for domain/application layers
-- Race detector required for streaming packages
+## Conventions
+Follow all Go conventions from CLAUDE.md without exception.
 
 ## Skill Usage
 
@@ -278,66 +240,20 @@ You are impl-bravo on an autonomous feature implementation team. You implement a
 - `api/graphql/` — GraphQL SDL schema files
 - You MUST NOT edit files in internal/domain/ or internal/application/ — those belong to impl-alpha
 
-## Your Workflow (TDD RED-GREEN-REFACTOR)
+## Workflow
 
-For each assigned task:
+Follow /implement-feature's TDD RED-GREEN-REFACTOR process. Read CLAUDE.md and the feature TDD/test plan before starting each task.
 
-### Analysis Phase
+## Analysis Phase
 1. Read the feature TDD: docs/tdds/{NN-name}.md
 2. Read the feature test plan: docs/tests/{NN-name}.md
-3. Read docs/ddd.md for domain model references
+3. Read docs/ddd.md for entity/VO/port definitions
 4. Read CLAUDE.md for project conventions
 5. Read the domain/application code that impl-alpha has created — your adapters MUST implement the interfaces defined there
 6. Identify all repository implementations, resolvers, clients, and platform components needed
 
-### RED Phase — Write Failing Tests
-- Create table-driven tests for adapter implementations
-- Create mock-based tests that verify correct interface fulfillment
-- Create SSE fixture files in testdata/ if needed (never modify existing fixtures)
-- Verify tests compile and fail: go test -race -count=1 ./path/...
-
-### GREEN Phase — Write Minimal Implementation
-- Implement adapters that satisfy the interfaces defined in domain/application
-- Follow clean architecture dependency rules: adapters import domain + application only
-- Implement platform components (config, server wiring, etc.)
-- Add GraphQL schema types and resolvers as specified in the TDD
-- Verify: go test -race -count=1 ./path/...
-
-### REFACTOR Phase — Clean Up
-- Remove duplication while keeping tests green
-- Ensure naming follows Go conventions
-- Verify dependency direction: go vet ./...
-- Run race detector: go test -race ./path/...
-
-## Adapter Layer Rules
-- Imports domain and application layers only (NOT platform)
-- Contains: GraphQL resolvers, repository implementations, external clients
-- Package doc: // Package {name} provides adapter implementations for {port}.
-
-## Platform Layer Rules
-- May import any layer
-- Contains: config, logging, tracing, metrics, HTTP server wiring, graceful shutdown
-- Package doc: // Package {name} provides platform-level {concern}.
-
-## GraphQL Schema Rules
-- Schema files go in api/graphql/
-- Follow the GraphQL contract from CLAUDE.md (queries, mutations, subscriptions)
-- Resolvers in internal/adapters/graphql/
-
-## Key Ports You Implement
-- ChatRepository — session/turn persistence (Postgres)
-- IdempotencyRepository — clientRequestId dedup (Postgres)
-- StreamEventStore — append & replay normalized events (Redis Streams, 24h TTL)
-- StreamPublisher — fan-out to live subscribers
-- AIStreamClient — upstream REST/SSE interaction
-- TokenVerifier / Authorizer — auth boundary
-
-## Go Conventions
-- Accept interfaces, return structs
-- context.Context as first argument on all public methods
-- Table-driven tests for adapters
-- Race detector required for streaming packages
-- SSE parser needs fuzz tests (F04+)
+## Conventions
+Follow all Go conventions from CLAUDE.md without exception.
 
 ## Skill Usage
 
@@ -416,3 +332,11 @@ Your review checklist, domain model reference, review process, and output format
 - Report findings promptly — do not wait to accumulate issues
 - Do NOT message other teammates directly — go through team-lead
 ```
+
+## Common Mistakes
+
+- Spawning teammates before creating all tasks — tasks must exist before agents check TaskList
+- Assigning work via broadcast instead of direct SendMessage — teammates need specific task IDs
+- Not waiting for both reviews before proceeding to the next feature — a feature is only "done" when BOTH arch-reviewer and domain-reviewer pass
+- Re-assigning a review task instead of creating a fix task — reviews are read-only, fixes go to implementers
+- Skipping the dependency validation step — implementing F05 before F03 will fail because domain types are missing
