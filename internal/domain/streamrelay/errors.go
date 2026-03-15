@@ -25,6 +25,30 @@ var (
 
 	// ErrInvalidSequence is returned when a sequence number is invalid.
 	ErrInvalidSequence = errors.New("invalid sequence number")
+
+	// ErrInvalidEventType is returned when an event type is invalid.
+	ErrInvalidEventType = errors.New("invalid event type")
+
+	// ErrInvalidFailureCode is returned when a failure code is empty.
+	ErrInvalidFailureCode = errors.New("invalid failure code")
+
+	// ErrInvalidFailureMessage is returned when a failure message is empty.
+	ErrInvalidFailureMessage = errors.New("invalid failure message")
+
+	// ErrInvalidStatusTransition is returned when a stream status transition is invalid.
+	ErrInvalidStatusTransition = errors.New("invalid status transition")
+
+	// ErrDuplicateTerminalEvent is returned when a second terminal event is attempted.
+	ErrDuplicateTerminalEvent = errors.New("duplicate terminal event")
+
+	// ErrUnauthorizedSubscription is returned when a subject is not authorized to subscribe to a stream.
+	ErrUnauthorizedSubscription = errors.New("unauthorized subscription")
+
+	// ErrInvalidAfterSequence is returned when the afterSequence parameter is invalid.
+	ErrInvalidAfterSequence = errors.New("invalid afterSequence")
+
+	// ErrStreamAlreadyClaimed is returned when a stream is already owned by another worker.
+	ErrStreamAlreadyClaimed = errors.New("stream already claimed")
 )
 
 // StreamErrorCode represents a stable, display-safe error code for stream failures.

@@ -5,12 +5,16 @@
 // - reserve or resolve clientRequestId for idempotency
 // - persist turn plus initial stream metadata in one transactional flow
 // - return (turnId, streamId) for handoff to stream relay
+// - coordinate AI gateway interaction and event normalization
+// - manage stream relay worker lifecycle
 package streamrelay
 
 import (
 	"context"
 	"errors"
+	"fmt"
 
+	"github.com/anthropics/go-sse-example/internal/domain/aigateway"
 	"github.com/anthropics/go-sse-example/internal/domain/conversation"
 	"github.com/anthropics/go-sse-example/internal/domain/identityaccess"
 	"github.com/anthropics/go-sse-example/internal/domain/streamrelay"
@@ -181,4 +185,467 @@ func (s *TurnSubmissionService) IdempotencyDecision(ctx context.Context, subject
 
 	// Some other error - conflict/ambiguous
 	return streamrelay.IdempotencyConflict, err
+}
+
+// StreamCoordinator orchestrates the stream relay lifecycle.
+//
+// Flow:
+// 1. Submit request to AI gateway
+// 2. Consume provider events from SSE stream
+// 3. Normalize events through EventNormalizer
+// 4. Append to StreamEventStore and publish to StreamPublisher
+// 5. Handle terminal events and stream lifecycle
+type StreamCoordinator struct {
+	aiClient      aigateway.AIStreamClient
+	normalizer    streamrelay.EventNormalizer
+	eventStore    streamrelay.StreamEventStore
+	publisher     streamrelay.StreamPublisher
+	streamRepo    streamrelay.StreamRepository
+	chatRepo      conversation.ChatRepository
+	workerID      string
+}
+
+// NewStreamCoordinator creates a new StreamCoordinator.
+func NewStreamCoordinator(
+	aiClient aigateway.AIStreamClient,
+	normalizer streamrelay.EventNormalizer,
+	eventStore streamrelay.StreamEventStore,
+	publisher streamrelay.StreamPublisher,
+	streamRepo streamrelay.StreamRepository,
+	chatRepo conversation.ChatRepository,
+	workerID string,
+) *StreamCoordinator {
+	if workerID == "" {
+		workerID = "coordinator-" + generateID()
+	}
+	return &StreamCoordinator{
+		aiClient:   aiClient,
+		normalizer: normalizer,
+		eventStore: eventStore,
+		publisher:  publisher,
+		streamRepo: streamRepo,
+		chatRepo:   chatRepo,
+		workerID:   workerID,
+	}
+}
+
+// generateID generates a short unique ID for worker identification.
+func generateID() string {
+	// Simple ID generation - in production, use a proper ID generator
+	return "worker"
+}
+
+// StartStream initiates the stream relay for a given turn.
+// It runs the relay loop in a goroutine and returns immediately.
+// The caller should use a WaitGroup or similar to wait for completion.
+func (c *StreamCoordinator) StartStream(ctx context.Context, turnID, streamID, subjectID string, userMessage string) error {
+	// Claim the stream for this worker
+	stream, err := c.streamRepo.ClaimStream(ctx, streamID, c.workerID)
+	if err != nil {
+		return fmt.Errorf("failed to claim stream: %w", err)
+	}
+	defer func() {
+		// Release ownership when done
+		_ = c.streamRepo.ReleaseStream(ctx, streamID, c.workerID)
+	}()
+
+	// Verify stream ownership
+	if !stream.IsOwnedBy(subjectID) {
+		return identityaccess.ErrUnauthorized
+	}
+
+	// Mark stream as started
+	stream.MarkStarted()
+	if err := c.streamRepo.SaveStream(ctx, stream); err != nil {
+		return fmt.Errorf("failed to update stream status: %w", err)
+	}
+
+	// Create the AI request
+	aiRequest := &aigateway.AIRequest{
+		StreamID: streamID,
+		Messages: []aigateway.AIMessage{
+			{Role: "user", Content: userMessage},
+		},
+		Model: "gpt-4", // Default model - should be configurable
+	}
+
+	// Submit request to AI gateway
+	handle, err := c.aiClient.SubmitRequest(ctx, aiRequest)
+	if err != nil {
+		// Mark stream as failed
+		_ = c.FailStream(ctx, streamID, "Failed to submit AI request")
+		return fmt.Errorf("failed to submit AI request: %w", err)
+	}
+
+	// Start the relay loop in a goroutine
+	go c.relayLoop(ctx, handle, streamID, turnID, subjectID)
+
+	return nil
+}
+
+// relayLoop consumes events from the AI stream and normalizes them.
+func (c *StreamCoordinator) relayLoop(ctx context.Context, handle aigateway.AIResponseHandle, streamID, turnID, subjectID string) {
+	defer handle.Close()
+
+	sequence := 0
+
+	for {
+		// Check context
+		if err := ctx.Err(); err != nil {
+			// Context cancelled - mark stream as cancelled
+			c.emitTerminalEvent(ctx, streamID, sequence, streamrelay.StreamCancelled, "Stream cancelled by context")
+			return
+		}
+
+		// Read next event from AI stream
+		aiEvent, err := handle.Next()
+		if err != nil {
+			// Stream error or EOF
+			c.emitTerminalEvent(ctx, streamID, sequence, streamrelay.StreamFailed, "Stream error: "+err.Error())
+			return
+		}
+
+		sequence++
+
+		// Parse provider event data
+		providerEvent, err := c.parseProviderEvent(aiEvent)
+		if err != nil {
+			c.emitTerminalEvent(ctx, streamID, sequence, streamrelay.StreamFailed, "Parse error: "+err.Error())
+			return
+		}
+
+		// Normalize the event
+		chatEvent, failureReason := c.normalizer.Normalize(ctx, streamID, sequence, providerEvent)
+		if failureReason != nil {
+			// Normalization failed - emit terminal failure event
+			c.emitTerminalEvent(ctx, streamID, sequence, streamrelay.StreamFailed, failureReason.Message)
+			return
+		}
+
+		if chatEvent == nil {
+			// Normalizer returned nil event without failure - skip
+			continue
+		}
+
+		// Append to event store
+		if err := c.eventStore.Append(ctx, chatEvent); err != nil {
+			// Log error but continue - we may still want to publish
+			// In production, this should be more robust
+		}
+
+		// Publish to live subscribers
+		if err := c.publisher.Publish(ctx, chatEvent); err != nil {
+			// Log error but continue
+		}
+
+		// Check if this is a terminal event
+		if chatEvent.IsTerminal() {
+			// Update turn status
+			c.updateTurnStatus(ctx, turnID, chatEvent.EventType())
+			return
+		}
+	}
+}
+
+// parseProviderEvent converts AIStreamEvent Data to a map.
+func (c *StreamCoordinator) parseProviderEvent(aiEvent *aigateway.AIStreamEvent) (map[string]any, error) {
+	if aiEvent == nil {
+		return nil, fmt.Errorf("nil AI event")
+	}
+	// In real implementation, this would parse the provider-specific format
+	// For now, we return a basic map with the raw data
+	return map[string]any{
+		"type": aiEvent.Type,
+		"data": string(aiEvent.Data),
+	}, nil
+}
+
+// emitTerminalEvent creates and emits a terminal event for the stream.
+func (c *StreamCoordinator) emitTerminalEvent(ctx context.Context, streamID string, sequence int, eventType streamrelay.ChatEventType, message string) {
+	// Create terminal event
+	data := map[string]any{
+		"reason": message,
+	}
+	chatEvent, err := streamrelay.NewChatEvent(streamID, sequence, eventType, data)
+	if err != nil {
+		return // Validation failed - nothing we can do
+	}
+
+	// Append to event store
+	_ = c.eventStore.Append(ctx, chatEvent)
+
+	// Publish to subscribers
+	_ = c.publisher.Publish(ctx, chatEvent)
+}
+
+// updateTurnStatus updates the turn status based on the terminal event type.
+func (c *StreamCoordinator) updateTurnStatus(ctx context.Context, turnID string, eventType streamrelay.ChatEventType) {
+	// Map event type to turn status
+	var status string
+	switch eventType {
+	case streamrelay.StreamCompleted:
+		status = "completed"
+	case streamrelay.StreamFailed:
+		status = "failed"
+	case streamrelay.StreamCancelled:
+		status = "cancelled"
+	default:
+		return
+	}
+
+	// Update turn status via repository
+	// In real implementation, this would call chatRepo.UpdateTurnStatus
+	_ = status
+}
+
+// CancelStream cancels an active stream.
+func (c *StreamCoordinator) CancelStream(ctx context.Context, streamID string) error {
+	// Load the stream
+	stream, err := c.streamRepo.GetStream(ctx, streamID)
+	if err != nil {
+		return err
+	}
+
+	// Check if stream can be cancelled
+	if !stream.AcceptsEvent(streamrelay.StreamCancelled) {
+		return streamrelay.ErrStreamTerminal
+	}
+
+	// Send cancellation to upstream
+	if err := c.aiClient.CancelStream(ctx, streamID); err != nil {
+		return err
+	}
+
+	// Mark stream as cancelled
+	stream.MarkCancelled()
+	if err := c.streamRepo.SaveStream(ctx, stream); err != nil {
+		return err
+	}
+
+	// Emit terminal event
+	lastSeq := stream.LastSequence()
+	c.emitTerminalEvent(ctx, streamID, lastSeq+1, streamrelay.StreamCancelled, "Stream cancelled by user")
+
+	return nil
+}
+
+// OnEvent handles an incoming normalized event for a stream.
+// It validates the event against stream lifecycle and persists it.
+func (c *StreamCoordinator) OnEvent(ctx context.Context, streamID string, event *streamrelay.ChatEvent) error {
+	// Load the stream
+	stream, err := c.streamRepo.GetStream(ctx, streamID)
+	if err != nil {
+		return err
+	}
+
+	// Validate: stream must accept this event type
+	if !stream.AcceptsEvent(event.EventType()) {
+		if event.EventType().IsTerminal() && stream.HasTerminalEvent() {
+			return streamrelay.ErrDuplicateTerminalEvent
+		}
+		return streamrelay.ErrStreamTerminal
+	}
+
+	// Validate: sequence must be strictly increasing
+	if event.Sequence() <= stream.LastSequence() {
+		return streamrelay.ErrInvalidSequence
+	}
+
+	// Append to event store
+	if err := c.eventStore.Append(ctx, event); err != nil {
+		return err
+	}
+
+	// Publish to live subscribers
+	if err := c.publisher.Publish(ctx, event); err != nil {
+		return err
+	}
+
+	// Update stream state
+	if event.IsTerminal() {
+		switch event.EventType() {
+		case streamrelay.StreamCompleted:
+			stream.MarkCompleted()
+		case streamrelay.StreamFailed:
+			stream.MarkCompleted() // Failed is terminal
+		case streamrelay.StreamCancelled:
+			stream.MarkCancelled()
+		}
+		if err := c.streamRepo.SaveStream(ctx, stream); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// CompleteStream marks a stream as successfully completed.
+func (c *StreamCoordinator) CompleteStream(ctx context.Context, streamID string) error {
+	stream, err := c.streamRepo.GetStream(ctx, streamID)
+	if err != nil {
+		return err
+	}
+
+	if !stream.AcceptsEvent(streamrelay.StreamCompleted) {
+		return streamrelay.ErrStreamTerminal
+	}
+
+	stream.MarkCompleted()
+	return c.streamRepo.SaveStream(ctx, stream)
+}
+
+// FailStream marks a stream as failed with a reason.
+func (c *StreamCoordinator) FailStream(ctx context.Context, streamID string, reason string) error {
+	stream, err := c.streamRepo.GetStream(ctx, streamID)
+	if err != nil {
+		return err
+	}
+
+	// Even if stream is terminal, we can record the failure reason
+	stream.SetTerminalFailure(reason)
+
+	// Emit terminal event
+	lastSeq := stream.LastSequence()
+	c.emitTerminalEvent(ctx, streamID, lastSeq+1, streamrelay.StreamFailed, reason)
+
+	return c.streamRepo.SaveStream(ctx, stream)
+}
+
+// ReplayService orchestrates the replay and live-tail subscription flow.
+//
+// Flow:
+// 1. Authorize subscription (subject must own stream)
+// 2. Replay cached events after afterSequence
+// 3. Switch to live tail mode
+// 4. Stop after terminal event
+type ReplayService struct {
+	streamRepo   streamrelay.StreamRepository
+	eventStore   streamrelay.StreamEventStore
+	publisher    streamrelay.StreamPublisher
+	authorizer   identityaccess.Authorizer
+}
+
+// NewReplayService creates a new ReplayService.
+func NewReplayService(
+	streamRepo streamrelay.StreamRepository,
+	eventStore streamrelay.StreamEventStore,
+	publisher streamrelay.StreamPublisher,
+	authorizer identityaccess.Authorizer,
+) *ReplayService {
+	return &ReplayService{
+		streamRepo:  streamRepo,
+		eventStore:  eventStore,
+		publisher:   publisher,
+		authorizer:  authorizer,
+	}
+}
+
+// SubscribeInput contains the input parameters for a stream subscription.
+type SubscribeInput struct {
+	Subject       *identityaccess.Subject
+	StreamID      string
+	AfterSequence int
+}
+
+// SubscribeResult contains the result of a successful subscription.
+type SubscribeResult struct {
+	EventChan <-chan *streamrelay.ChatEvent
+	Cancel    func()
+}
+
+// Subscribe subscribes to a stream with replay and live-tail.
+//
+// The subscription flow:
+// 1. Authorization check (subject must own stream)
+// 2. Replay phase: send all cached events where sequence > afterSequence
+// 3. Live tail phase: switch to publishing new events
+// 4. Terminal event: close channel after delivery
+func (s *ReplayService) Subscribe(ctx context.Context, input SubscribeInput) (*SubscribeResult, error) {
+	// 1. Authorization check
+	if input.Subject == nil {
+		return nil, identityaccess.ErrUnauthenticated
+	}
+
+	// Check if subject can access the stream
+	if err := s.authorizer.CanAccessStream(ctx, input.Subject, input.StreamID); err != nil {
+		return nil, err
+	}
+
+	// Load the stream to validate afterSequence
+	stream, err := s.streamRepo.GetStream(ctx, input.StreamID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Validate afterSequence
+	if !stream.CanReplayAfter(input.AfterSequence) {
+		return nil, streamrelay.ErrInvalidAfterSequence
+	}
+
+	// 2. Replay phase: load cached events
+	const replayLimit = 1000 // Reasonable limit for replay
+	cachedEvents, err := s.eventStore.Replay(ctx, input.StreamID, input.AfterSequence, replayLimit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load replay events: %w", err)
+	}
+
+	// 3. Create event channel for subscriber
+	eventChan := make(chan *streamrelay.ChatEvent, 100)
+
+	// Start subscription goroutine
+	go s.subscriptionLoop(ctx, input.StreamID, eventChan, cachedEvents)
+
+	// Create cancel function
+	cancel := func() {
+		s.publisher.Unsubscribe(ctx, input.StreamID)
+		close(eventChan)
+	}
+
+	return &SubscribeResult{
+		EventChan: eventChan,
+		Cancel:    cancel,
+	}, nil
+}
+
+// subscriptionLoop manages the subscription lifecycle.
+// It first delivers replay events, then switches to live tail mode.
+func (s *ReplayService) subscriptionLoop(ctx context.Context, streamID string, eventChan chan<- *streamrelay.ChatEvent, cachedEvents []*streamrelay.ChatEvent) {
+	defer close(eventChan)
+
+	// Replay phase: deliver cached events
+	for _, event := range cachedEvents {
+		select {
+		case <-ctx.Done():
+			return
+		case eventChan <- event:
+			// If this is a terminal event, close after delivery
+			if event.IsTerminal() {
+				return
+			}
+		}
+	}
+
+	// Live tail phase: subscribe to new events
+	liveChan, err := s.publisher.Subscribe(ctx, streamID)
+	if err != nil {
+		return
+	}
+	defer s.publisher.Unsubscribe(ctx, streamID)
+
+	// Deliver live events
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case event, ok := <-liveChan:
+			if !ok {
+				return
+			}
+			eventChan <- event
+			// Close after terminal event
+			if event.IsTerminal() {
+				return
+			}
+		}
+	}
 }

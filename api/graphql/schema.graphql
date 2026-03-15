@@ -298,15 +298,109 @@ type Mutation {
     """
     input: SubmitChatMessageInput!
   ): SubmitChatMessagePayload!
+
+  """
+  Cancels an active chat stream.
+  Requires authentication. The user must own the stream.
+
+  @param streamId: The stream ID to cancel.
+  """
+  cancelChatStream(
+    """
+    The stream ID to cancel.
+    """
+    streamId: ID!
+  ): Boolean!
+}
+
+
+# ============================================================================
+# Streaming Types
+# ============================================================================
+
+"""
+A normalized chat event from the stream.
+Events are ordered by sequence number.
+"""
+type ChatEvent {
+  """
+  The unique identifier for the stream this event belongs to.
+  """
+  streamId: ID!
+
+  """
+  The sequence number of this event in the stream.
+  Sequence numbers are strictly increasing and assigned by the server.
+  """
+  sequence: Int!
+
+  """
+  The type of event.
+  """
+  eventType: String!
+
+  """
+  When this event was created.
+  """
+  timestamp: DateTime!
+
+  """
+  The event data payload. Contents vary by eventType.
+  """
+  data: JSON!
+
+  """
+  Whether this is a terminal event (no more events will follow).
+  """
+  isTerminal: Boolean!
+}
+
+"""
+Possible event types in the chat stream.
+Values are: STREAM_STARTED, MESSAGE_DELTA, TOOL_CALL, TOOL_RESULT, WARNING, USAGE, STREAM_COMPLETED, STREAM_FAILED, STREAM_CANCELLED
+"""
+enum ChatEventType {
+  STREAM_STARTED
+  MESSAGE_DELTA
+  TOOL_CALL
+  TOOL_RESULT
+  WARNING
+  USAGE
+  STREAM_COMPLETED
+  STREAM_FAILED
+  STREAM_CANCELLED
 }
 
 # ============================================================================
-# Subscription Root (placeholder for future features)
+# Subscription Root
 # ============================================================================
 
 type Subscription {
   """
-  Placeholder for future subscriptions.
+  Real-time stream of chat events for a turn.
+
+  Flow:
+  1. Client calls submitChatMessage and receives streamId
+  2. Client subscribes to chatStream with that streamId
+  3. Events are delivered in sequence order
+  4. Client can reconnect using afterSequence to resume
+
+  Requires authentication. The user must own the stream.
+
+  @param streamId: The stream ID returned by submitChatMessage.
+  @param afterSequence: Resume from this sequence (exclusive). Default 0 for start of stream.
   """
-  _empty: String
+  chatStream(
+    """
+    The stream ID returned by submitChatMessage.
+    """
+    streamId: ID!
+
+    """
+    Resume from this sequence (exclusive).
+    Events with sequence > afterSequence will be returned.
+    Default 0 for start of stream.
+    """
+    afterSequence: Int = 0
+  ): ChatEvent!
 }

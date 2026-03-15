@@ -17,7 +17,7 @@ func TestIntegration_AuthenticatedMeQuery(t *testing.T) {
 		AuthTokenPrefix: "Bearer ",
 	}
 
-	handler := NewHandler(cfg, nil, nil)
+	handler := NewHandler(cfg, nil, nil, nil)
 
 	reqBody := graphQLRequest{Query: `{ me { subjectId displayName roles } }`}
 	body, _ := json.Marshal(reqBody)
@@ -68,7 +68,7 @@ func TestIntegration_UnauthenticatedMeQuery(t *testing.T) {
 		AuthTokenPrefix: "Bearer ",
 	}
 
-	handler := NewHandler(cfg, nil, nil)
+	handler := NewHandler(cfg, nil, nil, nil)
 
 	reqBody := graphQLRequest{Query: `{ me { subjectId } }`}
 	body, _ := json.Marshal(reqBody)
@@ -91,7 +91,7 @@ func TestIntegration_InvalidTokenFails(t *testing.T) {
 		AuthTokenPrefix: "Bearer ",
 	}
 
-	handler := NewHandler(cfg, nil, nil)
+	handler := NewHandler(cfg, nil, nil, nil)
 
 	reqBody := graphQLRequest{Query: `{ me { subjectId } }`}
 	body, _ := json.Marshal(reqBody)
@@ -124,7 +124,7 @@ func TestIntegration_RequestIDInResponse(t *testing.T) {
 		AuthTokenPrefix: "Bearer ",
 	}
 
-	handler := NewHandler(cfg, nil, nil)
+	handler := NewHandler(cfg, nil, nil, nil)
 
 	reqBody := graphQLRequest{Query: `{ me { subjectId } }`}
 	body, _ := json.Marshal(reqBody)
@@ -149,7 +149,7 @@ func TestIntegration_AuthErrorHasStableCode(t *testing.T) {
 		AuthTokenPrefix: "Bearer ",
 	}
 
-	handler := NewHandler(cfg, nil, nil)
+	handler := NewHandler(cfg, nil, nil, nil)
 
 	reqBody := graphQLRequest{Query: `{ me { subjectId } }`}
 	body, _ := json.Marshal(reqBody)

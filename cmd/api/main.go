@@ -21,7 +21,7 @@ func main() {
 		log.Fatalf("failed to load config: %v", err)
 	}
 
-	handler := server.NewHandler(cfg, nil, nil)
+	handler := server.NewHandler(cfg, nil, nil, nil)
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,

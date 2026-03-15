@@ -136,3 +136,63 @@ func (s *ChatStream) MarkCompleted() {
 func (s *ChatStream) MarkCancelled() {
 	s.SetStatus(StreamStatusCancelled)
 }
+
+// AcceptsEvent returns true if the stream can accept an event of the given type.
+// Streams in terminal state cannot accept any events.
+// Terminal event types can only be accepted if the stream is not already terminal.
+func (s *ChatStream) AcceptsEvent(eventType ChatEventType) bool {
+	// Terminal streams cannot accept any events
+	if s.status.IsTerminal() {
+		return false
+	}
+
+	// Non-terminal events are always accepted for active streams
+	if !eventType.IsTerminal() {
+		return true
+	}
+
+	// Terminal events are accepted if stream is not already terminal
+	return true
+}
+
+// CanReplayAfter returns true if a replay request with the given afterSequence is valid.
+// The afterSequence must be non-negative and cannot exceed the last sequence.
+func (s *ChatStream) CanReplayAfter(afterSequence int) bool {
+	if afterSequence < 0 {
+		return false
+	}
+	// Allow replaying from any point up to and including the last sequence
+	// afterSequence=0 means replay from start, afterSequence=lastSequence means only new events
+	return afterSequence <= s.lastSequence
+}
+
+// HasTerminalEvent returns true if the stream has already received a terminal event.
+func (s *ChatStream) HasTerminalEvent() bool {
+	return s.status.IsTerminal()
+}
+
+// TransitionStatus attempts to transition the stream to a new status.
+// Returns error if the transition is invalid.
+func (s *ChatStream) TransitionStatus(newStatus StreamStatus) error {
+	// If already terminal, cannot transition
+	if s.status.IsTerminal() {
+		return ErrStreamTerminal
+	}
+
+	// Validate transition rules
+	switch s.status {
+	case StreamStatusPending:
+		// Pending can go to any state
+		s.SetStatus(newStatus)
+	case StreamStatusActive:
+		// Active can only go to terminal states
+		if !newStatus.IsTerminal() && newStatus != StreamStatusActive {
+			return ErrInvalidStatusTransition
+		}
+		s.SetStatus(newStatus)
+	default:
+		return ErrInvalidStatusTransition
+	}
+
+	return nil
+}
